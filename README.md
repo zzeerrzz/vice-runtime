@@ -38,6 +38,10 @@
   with, and only loaded with AMD's valid signature. A `fidelityfx` folder next
   to `victory.exe`, or `VICTORY_FIDELITYFX_DIR`, works too.
 
+> **Branche `kaxus/rtx4060ti-16go`** (dépôt du groupe) : ce fork (`63b902f` du 28/11), plus des réglages mesurés
+> sur une RTX 4060 Ti 16 Go (PCIe x8), un Ryzen 5 7500F et 32 Go. Lanceur : `scripts/play-rtx4060ti.ps1`.
+> Mesures et défauts connus : [docs/rtx4060ti-16go.md](docs/rtx4060ti-16go.md).
+
 ## Quick start: how to run it
 
 **The easy way: one file, nothing to build**
