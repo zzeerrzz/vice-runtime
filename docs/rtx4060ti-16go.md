@@ -9,6 +9,14 @@ couche n'est pas modifié.
 RTX 4060 Ti 16 Go en **PCIe 4.0 x8** (pilote 616.92, Resizable BAR actif), Ryzen 5 7500F (6 cœurs, 12 fils),
 32 Go de RAM, écran 1080p, Windows 11. Le titre en build Xbox Series v1.0.2.1, profil Series X.
 
+## Invariant de qualité
+
+La cible est le rendu complet de toute la carte, pas un FPS obtenu en supprimant silencieusement du travail. Une
+table de descripteurs refusée, un draw/dispatch sans pipeline, une texture durablement en attente ou une ressource
+remplacée par du noir est un défaut à corriger. Les optimisations doivent réduire le coût, l'attente ou la mémoire
+sans faire disparaître de géométrie, de matériaux, de visages ni d'éclairage ; ce critère reste valable jusqu'à la
+fin du jeu et dans chaque nouvelle zone visitée.
+
 ## Lancer
 
 ```powershell
@@ -33,6 +41,9 @@ Par-dessus `play-foxhound.ps1` (Series X, sortie native 2560×1440, DLSS Quality
 | `VICTORY_SUBMIT_FRAMES=2`, `VICTORY_SUBMIT_DEPTH=128` | le titre restait bloqué 32 ms par image à ses présentations ; 0 ms avec, +23 % d'images calculées |
 | génération d'images DLSS x2 (`-FrameGen`) | environ 2 images affichées pour une calculée ; textures à 80 % de la carte |
 | `VICTORY_AMBIENT=1.2` | lumière d'appoint plus forte que 0,8 : les zones à l'ombre étaient trop noires |
+| `VICTORY_LEVELS_ON_DEMAND=1`, rattrapage textures 8/24 ms | réserve seulement les mipmaps détenues par le titre et vide le retard de streaming |
+| `VICTORY_DYNAMIC_SLOTS=524288` | agrandit la réserve NVIDIA (plafonnée à 499 999) afin qu'une table refusée ne supprime plus son draw |
+| `VICTORY_FRAMEGEN_WAITABLE=1` | empêche le pacer DLSS-G de bloquer `Present` sur le fil qui prépare les soumissions (PR 86, à mesurer sur cette carte) |
 
 ## Mesures
 

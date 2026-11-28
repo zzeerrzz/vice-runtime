@@ -26,6 +26,26 @@ $more = @{
     VICTORY_SUBMIT_FRAMES = '2'; VICTORY_SUBMIT_DEPTH = '128'
     # Lumière d'appoint plus forte que 0,8 : les zones à l'ombre étaient jugées trop noires.
     VICTORY_AMBIENT = '1.2'
+    # La carte atteignait sa limite logicielle de 80 % en déplacement : les nouvelles textures attendaient et
+    # le visage pouvait rester sans sa copie hôte. Les grosses textures ne réservent maintenant que les mipmaps
+    # réellement détenues par le titre (environ 3 Go économisés dans les mesures foxhound).
+    VICTORY_LEVELS_ON_DEMAND = '1'
+    # Le framegen a besoin d'une marge stable : 84 % a poussé le run à 14,95/16,38 Go et 126,9 ms/image.
+    # À 80 %, les nouvelles textures attendent parfois, mais le pilote ne commence pas à paginer la scène.
+    VICTORY_TEXTURE_ROOM_PERCENT = '80'
+    # DirectStorage remplit des pages physiques sans faire fauter les vues du titre. Réveiller aussi les slots
+    # de textures du monde touchés par ces écritures évite qu'une façade ou un panneau conserve aléatoirement
+    # la copie noire/précédente jusqu'au prochain contrôle d'empreinte (4, 12, 40... images plus tard).
+    VICTORY_PAGE_WRITES = '1'
+    # Un passage ordinaire consacre 8 ms au streaming. Avec au moins 1024 textures en retard, le rattrapage
+    # monte temporairement à 24 ms, assez pour vider la file sans les pointes de 48 ms du budget précédent.
+    VICTORY_TEXTURE_CATCHUP = '1'; VICTORY_TEXTURE_STAGE_MS = '8'
+    # NVIDIA limite le tas visible à 1 000 000 de vues. Les 262 144 slots dynamiques par défaut se vidaient
+    # dans le monde et chaque table refusée supprimait un draw. Le code plafonne cette demande à la moitié du tas.
+    VICTORY_DYNAMIC_SLOTS = '524288'
+    # Streamline cadence lui-même les images générées ; ce drapeau évite que Present bloque le fil de soumission.
+    # Sur la RTX 4090 de la PR 86 : 45,7 -> 3,0 ms dans Present et 14,0 -> 26,5 FPS natifs.
+    VICTORY_FRAMEGEN_WAITABLE = '1'
 }
 foreach ($k in $Plus.Keys) { $more[$k] = $Plus[$k] }
 $launch = @{ Exe = $Exe; More = $more }

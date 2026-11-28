@@ -1216,6 +1216,21 @@ mod tests {
         assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(43)), Some(Ok(43)));
     }
 
+    /// The waitable object is asked for only when switched on, with or without tearing.
+    #[test]
+    fn frame_generation_waitable_flag_is_opt_in() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+        };
+        assert_eq!(super::chain_flags_for(false, false), DXGI_SWAP_CHAIN_FLAG(0));
+        assert_eq!(super::chain_flags_for(true, false), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        assert_eq!(super::chain_flags_for(false, true), DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        assert_eq!(
+            super::chain_flags_for(true, true),
+            DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0)
+        );
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -10298,9 +10313,25 @@ fn tearing(factory: &IDXGIFactory2) -> bool {
     asked.is_ok() && allowed.as_bool()
 }
 
-/// The swap chain's flags for [`tearing`].
+/// The swap chain's flags for [`tearing`], plus the frame latency waitable
+/// object with `VICTORY_FRAMEGEN_WAITABLE=1`.
 fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
-    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    static WAITABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    chain_flags_for(
+        tearing,
+        *WAITABLE.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_WAITABLE").is_some_and(|v| v == "1")),
+    )
+}
+
+/// With the waitable object asked for, Streamline's DLSS-G pacer queues the
+/// generated presents without blocking the thread that also prepares the
+/// submissions (Streamline DLSS-G guide, 12.1). Nothing here waits on the
+/// object. On an RTX 4090, Present went from 45.7 to 3.0 ms a frame
+/// (Grimkaaah/Victory PR 86). Off by default, for A/B runs.
+fn chain_flags_for(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let tear = if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 } else { 0 };
+    let wait = if waitable { DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 } else { 0 };
+    DXGI_SWAP_CHAIN_FLAG(tear | wait)
 }
 
 /// The frame rate, shown in the window's caption every second and logged
