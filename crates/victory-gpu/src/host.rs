@@ -11162,6 +11162,8 @@ impl Host {
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
+            // The Kaxus mod menu (`VICTORY_KAXUS_MENU`), over everything else.
+            crate::kaxus::draw(&self.device, self.queue(), &copy.list, &back, (width, height), format, p.hwnd);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {

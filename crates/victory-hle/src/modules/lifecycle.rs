@@ -518,7 +518,7 @@ extern "system" fn window_proc(
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
         // F1 open: the arrow, for the mouse is free then.
-        let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        let menu = victory_gpu::menu_takes_input();
         unsafe {
             wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
         };
@@ -526,6 +526,10 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    // The Kaxus mod menu sees every message first; while shown it keeps keys and clicks.
+    if victory_gpu::kaxus::window_message(hwnd as _, message, wparam, lparam) {
+        return 0;
     }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),

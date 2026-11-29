@@ -1397,7 +1397,7 @@ mod host {
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let menu_open = victory_gpu::menu_takes_input();
             let buttons = if menu_open {
                 0
             } else {
@@ -1421,6 +1421,13 @@ mod host {
             }
             #[allow(unused_mut)]
             let mut pad = self.pads[slot]?;
+            // The Kaxus menu reads the pad itself while it is shown: the title keeps the
+            // sticks (moving, looking) but not the buttons.
+            if victory_gpu::MOD_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                pad.buttons = 0;
+                pad.left_trigger = 0.0;
+                pad.right_trigger = 0.0;
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1436,8 +1443,8 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            // The F1 settings menu takes the keyboard while it is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            // The F1 settings menu or the Kaxus menu takes the keyboard while it is shown.
+            if victory_gpu::menu_takes_input() {
                 return Vec::new();
             }
             let mut down = scripted();

@@ -213,7 +213,7 @@ extern "system" fn update() {
             s.scanned = true;
             scan();
         }
-        let menu = crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+        let menu = crate::menu_takes_input();
         let focus = !menu && focused();
         let [mut f5, mut f6] = s.keys;
         let god = focus && pressed(VK_F5, &mut f5);
