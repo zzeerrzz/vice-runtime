@@ -14,12 +14,15 @@
 //! [`update`] in those sixteen bytes, and [`update`] calls the body itself.
 //! Script commands called from there run where the title's own scripts run.
 //!
-//! **Script commands.** A command is a function `fn(&mut NativeContext)`,
-//! RAGE's `scrNativeCallContext`: a pointer to the return slot, the number
-//! of arguments, a pointer to the arguments (8 bytes each). Its address is
-//! read from `VICTORY_MODS_NATIVES` (default `victory-natives.txt` beside
-//! the settings file), lines `NAME=0xRVA`: none is known yet, see
-//! `docs/kaxus-mod-menu.md`. A command not in the file is not called.
+//! **Script commands.** A command is a function `fn(&mut NativeContext)`.
+//! GTA VI's context is not GTA V's `scrNativeCallContext`: it is a pointer
+//! to the arguments (8 bytes each), a pointer to the result slots, then the
+//! two counts (`trace`, handler 139 of the interpreter). The scripts name a
+//! command by its offset in the image, not by a hash. Its address is read
+//! from `VICTORY_MODS_NATIVES` (default `victory-natives.txt` beside the
+//! settings file), lines `NAME=0xRVA`: `VICTORY_MODS_TRACE=1` lists the
+//! commands the scripts call (`trace`). A command not in the file is not
+//! called.
 //!
 //! **The search.** With `VICTORY_MODS_DISCOVER=<seconds>`, that long after
 //! the first update the hook reads (never writes) the title's committed
@@ -42,6 +45,9 @@
 #![cfg(windows)]
 
 mod sampler;
+mod trace;
+
+pub use trace::NativeCtx as NativeContext;
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -67,17 +73,6 @@ const TEXT: (usize, usize) = (0x1000, 0x1000 + 0x5f3f966);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
-
-/// RAGE's `scrNativeCallContext`, as far as a call needs it.
-#[repr(C)]
-pub struct NativeContext {
-    ret: *mut u64,
-    arg_count: u32,
-    args: *mut u64,
-    data_count: u32,
-    /// Room the title uses for vectors it copies back (`SetVectorResults`).
-    scratch: [u64; 24],
-}
 
 /// The arguments and the return slots of one call.
 pub struct Call {
@@ -136,11 +131,10 @@ fn invoke(name: &str, mut call: Call) -> Option<[u64; 4]> {
     let rva = *natives().get(name)?;
     let base = BASE.load(Ordering::Acquire);
     let mut context = NativeContext {
-        ret: call.ret.as_mut_ptr(),
-        arg_count: call.count as u32,
         args: call.args.as_mut_ptr(),
-        data_count: 0,
-        scratch: [0; 24],
+        ret: call.ret.as_mut_ptr(),
+        argc: call.count as u32,
+        retc: call.ret.len() as u32,
     };
     // SAFETY: an address from the file, inside the title's code; called on
     // the thread that runs the title's scripts, as they call it.
@@ -155,6 +149,9 @@ pub fn attach(base: usize) {
         return;
     }
     BASE.store(base, Ordering::Release);
+    if std::env::var("VICTORY_MODS_TRACE").ok().as_deref() == Some("1") {
+        trace::attach(base);
+    }
     let site = (base + UPDATE) as *mut u8;
     // SAFETY: the title's image is mapped; we read 16 bytes of its code.
     let found = unsafe { std::slice::from_raw_parts(site, 16) };
