@@ -6,8 +6,12 @@ Build personnelle de **zzeerrzz** : un fork de
 
 - **l'éviction des textures marquées, corrigée** : la carte reste dans son budget au lieu de déborder sur le PC
   ([rapport](docs/rapports/2026-11-29-eviction-textures-marquees.md)) ;
-- **un menu de mod en cours** : appel des natives du jeu depuis le thread des scripts, god mode, apparition de véhicules,
-  liste des modèles ([conception](docs/kaxus-mod-menu.md), [natives](docs/rapports/2026-11-29-natives-gta6-interpreteur.md)) ;
+- **un menu de mod en cours** : son interface est le dépôt [kaxus-menu](https://github.com/zzeerrzz/kaxus-menu) (`KaxusMenu.dll`) ;
+  ce qu'il fait dans le jeu est ici (`crates/victory-gpu/src/mods.rs` et `mods/`), en appelant les natives du jeu depuis le thread des scripts.
+  Ce qui marche : god mode, no clip, argent, armes, tenue, apparition de véhicules ; Never Wanted, éditeur, réparation,
+  nettoyage, pneus et Engine Boost restent à vérifier en jeu
+  ([conception](docs/kaxus-mod-menu.md), [natives](docs/rapports/2026-11-29-natives-gta6-interpreteur.md)).
+  Lancement : `VICTORY_KAXUS_MENU=<chemin>\KaxusMenu.dll`, `VICTORY_MODS=1`, `VICTORY_MODS_NATIVES=victory-natives.txt` ;
 - **des lanceurs en un clic** ([launchers/](launchers/)) et les réglages mesurés ([docs/rtx4060ti-16go.md](docs/rtx4060ti-16go.md)).
 
 **Aucun fichier du jeu, aucune clé, aucun dump.** Il faut **ton propre dump** de *ta* console. Ce projet n'est ni affilié
