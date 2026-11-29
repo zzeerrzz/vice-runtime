@@ -32,10 +32,16 @@
 //! [`LONG_RUN`] pointers into the code: a loaded script's resolved command
 //! list (one pointer per command it calls) is such a run.
 //!
+//! **The sampler.** `VICTORY_MODS_SAMPLE=<seconds>` profiles the script thread
+//! inside the update (`sampler`), to find the script interpreter and the
+//! commands it calls without reading all memory on the game's thread.
+//!
 //! Keys, while our window has the focus and the F1 menu is closed:
 //! F5 god mode on/off, F6 a car in front of the player.
 
 #![cfg(windows)]
+
+mod sampler;
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -171,6 +177,9 @@ pub fn attach(base: usize) {
         VirtualProtect(site.cast(), 16, old, &mut old);
     }
     tracing::info!(at = format_args!("{:#x}", base + UPDATE), "mods: hooked CTheScripts update");
+    if let Some(after) = std::env::var("VICTORY_MODS_SAMPLE").ok().and_then(|v| v.parse::<u64>().ok()) {
+        let _ = std::thread::Builder::new().name("victory-mods-sampler".into()).spawn(move || sampler::run(after));
+    }
 }
 
 /// What the hook does between frames.
@@ -240,8 +249,18 @@ extern "system" fn update() {
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: the body the replaced jump went to.
     let body: extern "system" fn() = unsafe { std::mem::transmute(base + UPDATE_BODY) };
+    if SCRIPT_THREAD.load(Ordering::Relaxed) == 0 {
+        // SAFETY: plain query.
+        SCRIPT_THREAD.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Release);
+    }
+    IN_SCRIPTS.store(true, Ordering::Release);
     body();
+    IN_SCRIPTS.store(false, Ordering::Release);
 }
+
+/// The thread `CTheScripts` updates on, and whether it is inside that update now (the sampler).
+static SCRIPT_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
 
 /// The player's character, by the commands (`PLAYER_PED_ID`).
 fn player_ped() -> Option<i32> {
