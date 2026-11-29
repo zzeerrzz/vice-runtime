@@ -133,7 +133,6 @@ F2  MODS                                   ESC FERME
 - Lié à v1.0.2.1 : une autre version n'est pas détournée (vérification des octets), et les RVA du fichier ne valent que pour cette version.
 - Solo uniquement. `CREATE_VEHICLE` est appelé avec `isNetwork=false`. Le multijoueur est hors sujet.
 - La disposition du contexte d'appel est supposée : à confirmer sur un premier handler avant d'appeler quoi que ce soit avec des arguments.
-- Rien n'est envoyé hors du PC. Aucun fichier du GDKX n'a servi.
 
 ## Fichiers
 

@@ -1,0 +1,6 @@
+# Copie ce fichier en victory-settings.txt à la racine du dépôt (c'est le fichier du menu F1).
+# Il passe AU-DESSUS des réglages de lancement à chaque démarrage.
+VICTORY_ADVISOR=1
+VICTORY_MENU_DLSS=balanced
+VICTORY_MENU_FRAMEGEN=2
+VICTORY_MENU_FG_TYPE=auto

@@ -1,4 +1,38 @@
-# VIctory on NVIDIA
+# vice-runtime
+
+Build personnelle de **zzeerrzz** : un fork de
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+(lui-même basé sur foxhound et VIctory) réglé pour une **RTX 4060 Ti 16 Go**, avec :
+
+- **l'éviction des textures marquées, corrigée** : la carte reste dans son budget au lieu de déborder sur le PC
+  ([rapport](docs/rapports/2026-11-29-eviction-textures-marquees.md)) ;
+- **un menu de mod en cours** : appel des natives du jeu depuis le thread des scripts, god mode, apparition de véhicules,
+  liste des modèles ([conception](docs/kaxus-mod-menu.md), [natives](docs/rapports/2026-11-29-natives-gta6-interpreteur.md)) ;
+- **des lanceurs en un clic** ([launchers/](launchers/)) et les réglages mesurés ([docs/rtx4060ti-16go.md](docs/rtx4060ti-16go.md)).
+
+**Aucun fichier du jeu, aucune clé, aucun dump.** Il faut **ton propre dump** de *ta* console. Ce projet n'est ni affilié
+à Rockstar Games ou Take-Two, ni approuvé par eux. Grand Theft Auto est leur marque.
+
+| Réglage (Series X 1440p, DLSS équilibré, génération d'images x2) | fps natifs |
+|---|---|
+| Base, 2 000 à 4 000 draws | ~20 |
+| Base, plus de 8 000 draws | ~12 |
+| Éviction des textures marquées, ~6 000 draws | ~18 (à confirmer sur 10 min) |
+
+### Jouer
+
+```powershell
+setx VICE_GAME "D:\chemin\vers\game_scarlett_master.exe"
+launchers\JOUER.bat
+```
+
+Pour l'éviction des textures : `launchers\vice-play.ps1 -Preload -Plus 'VICTORY_SLOT_EVICT=1,VICTORY_SAMPLED_MARKS=1,VICTORY_SAMPLED_EVICT=1'`.
+Pour construire : la section « How to run it » ci-dessous (`cargo build --release -p victory`).
+
+
+---
+
+## VIctory on NVIDIA (README du fork amont)
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
