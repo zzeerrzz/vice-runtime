@@ -66,6 +66,26 @@ pub fn menu_takes_input() -> bool {
     SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
         || MOD_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// The mod menu's no clip is on (`mods::noclip`): the input module keeps the left stick and
+/// the triggers from the title (it would walk or drive), as YimMenu disables those controls.
+pub static NOCLIP_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The pad the title would have seen, before the no clip took it: left stick x, y, left and
+/// right triggers (`f32` bits). The keyboard comes in through the same pad (mouse and keyboard
+/// bindings), so the no clip reads both here.
+static NOCLIP_INPUT: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
+/// Called by the input module with the pad it is about to give the title.
+pub fn set_noclip_input(values: [f32; 4]) {
+    for (slot, value) in NOCLIP_INPUT.iter().zip(values) {
+        slot.store(value.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The last pad the input module saw: left stick x, y, left and right triggers.
+pub fn noclip_input() -> [f32; 4] {
+    NOCLIP_INPUT.each_ref().map(|slot| f32::from_bits(slot.load(std::sync::atomic::Ordering::Relaxed)))
+}
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
