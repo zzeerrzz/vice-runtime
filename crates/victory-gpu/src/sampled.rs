@@ -98,6 +98,19 @@ pub(crate) fn gpu() -> Option<u64> {
 /// reads shows nothing for that long and until it is made again.
 const PARTS: usize = 8;
 
+/// Frames a mark may take to reach `seen`: a part is taken a frame, so a
+/// bit set just after its part was read waits [`PARTS`] frames; twice
+/// that for room. At 3 fps that is five seconds, longer than slot
+/// eviction's idle time under pressure: without it, textures on screen
+/// were let go before their marks were read (29/11, RTX 4060 Ti).
+pub(crate) const LAG_FRAMES: u64 = 2 * PARTS as u64;
+
+/// What held trusted eviction of textures picked by index back
+/// (`crate::resource::slot_evict`), since the start: passes when the
+/// window was not steady (a loading screen, a menu, too soon), textures
+/// made or used too lately, and bytes over the rate.
+pub(crate) static HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// The dwords [`take`] reads: those of the slots a view heap has, a
 /// multiple of `4 * PARTS`.
 fn used_words() -> usize {
@@ -203,6 +216,7 @@ fn take(m: &Marks, frame: u64) {
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
         let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let [unsteady, young, over] = HELD.each_ref().map(|c| c.load(Relaxed));
         tracing::info!(
             "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1): {sweep} marked over the last {PARTS} frames; \
              slot eviction's last pass: of {blocked} textures shown by a slot shaders pick by index, \
@@ -211,7 +225,9 @@ fn take(m: &Marks, frame: u64) {
             if evict_on() {
                 format!(
                     "; let go with them (VICTORY_SAMPLED_EVICT=1), since the start: {noted} slots picked by index put back to null, \
-                     {queued} of them queued again as a shader read them, {waiting} null now"
+                     {queued} of them queued again as a shader read them, {waiting} null now; \
+                     held back: {unsteady} passes not steady, {young} textures too young, {} MB over the rate",
+                    over >> 20
                 )
             } else {
                 String::new()

@@ -3083,6 +3083,75 @@ fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option
     ring.iter().rev().find(|&&(_, ms)| ms <= at_ms).map(|&(frame, _)| frame)
 }
 
+/// Trusted eviction of textures picked by index (`VICTORY_SAMPLED_EVICT=1`)
+/// trusts the marks only over a window of steady world frames. On 29/11
+/// (RTX 4060 Ti, run 111357) it let 11,234 slots (7.6 GB) go within
+/// seconds of the world's first frame: the textures had been made during
+/// the loading screen, no shader had drawn them yet, and at 2 fps the
+/// marks lagged behind the idle time. The copies were made again at
+/// 377 MB a frame until the title hung and crashed.
+///
+/// The settings: the window in milliseconds (`VICTORY_SAMPLED_EVICT_IDLE_S`,
+/// 30 s, 5 to 600; at least the sweep's idle time), the draws a frame
+/// below which a second of it is not steady (`VICTORY_SAMPLED_EVICT_DRAWS`,
+/// 1,500: the loading screen and menus draw a few hundred), and the bytes a
+/// second trusted eviction may let go (`VICTORY_SAMPLED_EVICT_MB_S`, 256,
+/// 16 to 4,096).
+#[cfg(windows)]
+fn indexed_settings() -> (u64, u64, u64) {
+    static S: std::sync::OnceLock<(u64, u64, u64)> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        (
+            num("VICTORY_SAMPLED_EVICT_IDLE_S").unwrap_or(30).clamp(5, 600) * 1000,
+            num("VICTORY_SAMPLED_EVICT_DRAWS").unwrap_or(1500),
+            num("VICTORY_SAMPLED_EVICT_MB_S").unwrap_or(256).clamp(16, 4096) << 20,
+        )
+    })
+}
+
+/// Of `ring` (milliseconds, frame, draws since the start; oldest first, a
+/// point a second): the frame at or before `from_ms`, if every second from
+/// there on drew at least `light` draws a frame, the window holds at least
+/// two points, and that frame lies at least `lag` frames before `frame`
+/// (the marks' delay). `None` otherwise: the marks cannot be trusted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn steady_cutoff(ring: &std::collections::VecDeque<(u64, u64, u64)>, from_ms: u64, frame: u64, lag: u64, light: u64) -> Option<u64> {
+    let start = ring.iter().rposition(|&(ms, ..)| ms <= from_ms)?;
+    let points: Vec<&(u64, u64, u64)> = ring.iter().skip(start).collect();
+    if points.len() < 2 {
+        return None;
+    }
+    for pair in points.windows(2) {
+        let (&(_, f0, d0), &(_, f1, d1)) = (pair[0], pair[1]);
+        let frames = f1.saturating_sub(f0);
+        if frames == 0 || d1.saturating_sub(d0) / frames < light {
+            return None;
+        }
+    }
+    let cutoff = points[0].1;
+    (frame.saturating_sub(cutoff) >= lag).then_some(cutoff)
+}
+
+/// A bucket of bytes refilled at `per_s` a second up to `per_s`: whether
+/// `want` bytes may go at `now_ms`, and the bucket (time, bytes) after.
+/// A first take finds it full. One copy larger than the whole bucket may
+/// go when it is full, so that no texture is held for ever.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn bucket_take(state: (u64, u64), now_ms: u64, per_s: u64, want: u64) -> (bool, (u64, u64)) {
+    let (at, have) = state;
+    let have = if at == 0 {
+        per_s
+    } else {
+        have.saturating_add(now_ms.saturating_sub(at).saturating_mul(per_s) / 1000).min(per_s)
+    };
+    if want <= have || have == per_s {
+        (true, (now_ms, have.saturating_sub(want)))
+    } else {
+        (false, (now_ms, have))
+    }
+}
+
 /// The addresses of the oldest of `copies` (address, last use, bytes),
 /// sorted, whose bytes first cover `need`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -3146,6 +3215,29 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
         frame_at(&ring, now_ms.saturating_sub(idle_ms))
     };
+    // Trusted eviction of textures picked by index: the window over which
+    // the marks are read, when it was steady ([`steady_cutoff`]).
+    static STEADY: std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64)>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    let (indexed_ms, light, per_s) = indexed_settings();
+    let indexed_ms = indexed_ms.max(idle_ms);
+    let indexed_cutoff = crate::sampled::evict_on().then(|| {
+        let mut ring = STEADY.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.back().is_none_or(|&(ms, ..)| now_ms >= ms + 1000) {
+            ring.push_back((now_ms, frame, crate::list::draws_ever()));
+        }
+        while ring.len() > 620 {
+            ring.pop_front();
+        }
+        steady_cutoff(&ring, now_ms.saturating_sub(indexed_ms), frame, crate::sampled::LAG_FRAMES, light)
+    });
+    let indexed_cutoff = match indexed_cutoff {
+        Some(None) => {
+            crate::sampled::HELD[0].fetch_add(1, Relaxed);
+            None
+        }
+        c => c.flatten(),
+    };
     // (After the ring above, which a flush reads with the switch off too.)
     // A flush needs neither the switch nor the card's numbers.
     let settings = slot_evict_settings().zip(video);
@@ -3204,7 +3296,21 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if copies.is_empty() {
         return (0, 0);
     }
-    let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let (mut slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff, indexed_cutoff);
+    // A texture picked by index goes only if its copy too was made or used
+    // before the window: one made since may not have been drawn yet.
+    slots.retain(|&at, s| {
+        if !s.iter().any(|&(_, _, indexed)| indexed) {
+            return true;
+        }
+        // SAFETY: as above (the table is held).
+        let used = unsafe { &*(at as *const Resource) }.host.used.load(Relaxed);
+        let old = crate::host::long_ago(used, indexed_ms, frames);
+        if !old {
+            crate::sampled::HELD[1].fetch_add(1, Relaxed);
+        }
+        old
+    });
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
@@ -3216,8 +3322,23 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         crate::sampled::COLD[2].store(bytes, Relaxed);
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
+    let sizes: std::collections::HashMap<usize, u64> = copies.iter().map(|&(at, _, b)| (at, b)).collect();
+    static BUCKET: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
     let (mut n, mut bytes) = (0u64, 0u64);
     for at in oldest_covering(copies, need) {
+        // Trusted eviction of a texture picked by index: at most `per_s`
+        // bytes a second, so that a wrong guess costs a few textures made
+        // again, not gigabytes.
+        if slots[&at].iter().any(|&(_, _, indexed)| indexed) {
+            let size = sizes.get(&at).copied().unwrap_or(0);
+            let mut b = BUCKET.lock().unwrap_or_else(|e| e.into_inner());
+            let (ok, after) = bucket_take(*b, now_ms, per_s, size);
+            *b = after;
+            if !ok {
+                crate::sampled::HELD[2].fetch_add(size, Relaxed);
+                continue;
+            }
+        }
         // SAFETY: as above (the table is held).
         let r = unsafe { &*(at as *const Resource) };
         let reset = crate::descriptor::evict_slots(at, &slots[&at]);
@@ -4577,6 +4698,61 @@ mod tests {
         assert_eq!(frame_at(&ring, 2_500), Some(114));
         assert_eq!(frame_at(&ring, 3_000), Some(130));
         assert_eq!(frame_at(&ring, 999), None, "the ring does not reach back that far");
+    }
+
+    /// The marks are trusted only over a window of world frames: not over
+    /// the loading screen's, not while they may still be on their way.
+    #[test]
+    fn the_marks_are_trusted_over_steady_world_frames_only() {
+        // (ms, frame, draws since the start): 10 fps, 5,000 draws a frame.
+        let world: std::collections::VecDeque<(u64, u64, u64)> =
+            (0..40u64).map(|s| (s * 1000, s * 10, s * 10 * 5000)).collect();
+        assert_eq!(steady_cutoff(&world, 9_000, 390, 16, 1500), Some(90));
+        // The window starts before the ring: nothing known.
+        let late: std::collections::VecDeque<_> = world.iter().copied().skip(20).collect();
+        assert_eq!(steady_cutoff(&late, 9_000, 390, 16, 1500), None);
+        // A loading screen in the window (300 draws a frame for a second).
+        let mut loading = world.clone();
+        for p in loading.iter_mut().skip(25) {
+            p.2 -= 10 * 4700;
+        }
+        assert_eq!(steady_cutoff(&loading, 9_000, 390, 16, 1500), None);
+        // Before the loading screen only: steady.
+        assert_eq!(steady_cutoff(&loading, 9_000, 240, 16, 1500), None, "the window runs to the ring's end");
+        // A frame that did not move: not steady.
+        let mut stuck = world.clone();
+        stuck[30].1 = stuck[29].1;
+        assert_eq!(steady_cutoff(&stuck, 9_000, 390, 16, 1500), None);
+        // Too few frames since the cutoff for the marks to arrive.
+        let slow: std::collections::VecDeque<(u64, u64, u64)> = (0..10u64).map(|s| (s * 1000, s, s * 5000)).collect();
+        assert_eq!(steady_cutoff(&slow, 2_000, 9, 16, 1500), None);
+        assert_eq!(steady_cutoff(&slow, 2_000, 18, 16, 1500), Some(2));
+        // A window of a single point says nothing.
+        assert_eq!(steady_cutoff(&world, 39_000, 400, 0, 1500), None);
+    }
+
+    #[test]
+    fn trusted_eviction_lets_go_at_a_rate() {
+        let mb = 1u64 << 20;
+        // The first take finds the bucket full.
+        let (ok, b) = bucket_take((0, 0), 1_000, 256 * mb, 200 * mb);
+        assert!(ok);
+        assert_eq!(b, (1_000, 56 * mb));
+        // Not enough left: held, and the bucket keeps what it had.
+        let (ok, b) = bucket_take(b, 1_000, 256 * mb, 100 * mb);
+        assert!(!ok);
+        assert_eq!(b, (1_000, 56 * mb));
+        // Half a second refills half the rate.
+        let (ok, b) = bucket_take(b, 1_500, 256 * mb, 100 * mb);
+        assert!(ok);
+        assert_eq!(b, (1_500, 84 * mb));
+        // Never over the rate however long it waits.
+        let (_, b) = bucket_take(b, 60_000, 256 * mb, 0);
+        assert_eq!(b.1, 256 * mb);
+        // A copy larger than the bucket goes when the bucket is full.
+        let (ok, b) = bucket_take(b, 60_000, 256 * mb, 300 * mb);
+        assert!(ok);
+        assert_eq!(b.1, 0);
     }
 
     /// The oldest copies go first, until their bytes cover the need; the
