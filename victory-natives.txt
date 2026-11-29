@@ -1,0 +1,56 @@
+# Commandes de script (natives) de game_scarlett_master.exe v1.0.2.1, NOM=0xRVA.
+# Lu par crates/victory-gpu/src/mods.rs (VICTORY_MODS_NATIVES). Ajouter 0x140000000 pour Ghidra.
+# Les noms viennent de GTA V/RDR2 : GTA VI n'en contient aucun. Méthode : formes (argc/retc) des enrobages,
+# ordre alphabétique des natives dans chaque groupe, trace en jeu (VICTORY_MODS_TRACE) et implémentations.
+# Convention GTA VI : identifiant d'entité et vecteur = 2 cases de 8 octets (16 octets), angles en radians,
+# modèles = hash 64 bits (GET_ENTITY_MODEL), joueur = entier (0 en solo).
+# Sûr = vérifié par l'implémentation ; probable = forme et position alphabétique seulement.
+
+# --- Joueur (groupe 0x44fba00-0x450c0f0)
+PLAYER_PED_ID=0x4504480            # sûr : () -> personnage du joueur, la native la plus appelée (~28 000/min)
+GET_PLAYER_PED=0x45013e0           # sûr : (joueur entier) -> personnage
+
+# --- Entité (groupe 0x3c07e50-0x3c1b590)
+DOES_ENTITY_EXIST=0x3c07510        # probable : (entité) -> bool
+GET_ENTITY_CAN_BE_DAMAGED=0x3c09b60 # sûr : !(composant dégâts +0x10 & 0x10)
+GET_ENTITY_COORDS=0x3c09d00        # sûr : (entité, vivant) -> vecteur
+GET_ENTITY_HEADING=0x3c09ed0       # sûr : (entité) -> radians [0, 2pi)
+GET_ENTITY_HEALTH=0x3c09f50        # sûr : (entité) -> entier, arrondi façon GTA V
+GET_ENTITY_HEIGHT=0x3c0a020        # probable : (entité, vecteur, bool, bool) -> flottant
+GET_ENTITY_MAX_HEALTH=0x3c0a3e0    # sûr : (entité) -> entier (santé max du composant)
+GET_ENTITY_MODEL=0x3c0a460         # sûr : (entité) -> hash 64 bits du modèle
+GET_ENTITY_ROTATION=0x3c0a7b0      # probable : (entité, ordre) -> vecteur
+GET_ENTITY_TYPE=0x3c0a9e0          # probable : (entité) -> 1 ped, 2 véhicule, 3 objet
+SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP=0x3c132b0  # sûr : (entité, bool, groupe), mode 1
+SET_ENTITY_COORDS=0x3c135b0        # probable : (entité, vecteur, bool x4)
+SET_ENTITY_HEADING=0x3c13b80       # sûr : (entité, radians)
+SET_ENTITY_HEALTH=0x3c13be0        # sûr : (entité, santé, instigateur, bool, bool)
+SET_ENTITY_ONLY_DAMAGED_BY_PLAYER=0x3c14980                # sûr : (entité, bool), indice de dégâts 5
+SET_ENTITY_ONLY_DAMAGED_BY_RELATIONSHIP_GROUP=0x3c149e0    # sûr : (entité, bool, groupe), mode 2
+SET_ENTITY_PROOFS=0x3c14ac0        # sûr : (entité, masque 8 bits de protections, bool) ; 0xff = toutes
+WOULD_ENTITY_BE_OCCLUDED=0x3c18650 # probable : (modèle, vecteur, bool) -> bool
+
+# --- Horloge et divers
+GET_CLOCK_DAY_OF_MONTH=0x3cd0d70   # sûr (valeurs en jeu)
+GET_CLOCK_DAY_OF_WEEK=0x3cd0dc0    # probable (position)
+GET_CLOCK_HOURS=0x3cd0e10          # sûr
+GET_CLOCK_MINUTES=0x3cd0e60        # sûr
+GET_CLOCK_MONTH=0x3cd0eb0          # sûr
+GET_CLOCK_SECONDS=0x3cd0f00        # sûr
+GET_CLOCK_YEAR=0x3cd0f50           # sûr
+GET_FRAME_COUNT=0x3e85700          # probable : compteur qui monte d'un par image
+GET_GAME_TIMER=0x3e87e10           # probable : millisecondes croissantes
+
+# --- Modèles et streaming (groupe 0x445c500-0x446a870)
+IS_MODEL_A_PED=0x44604e0           # sûr : infos modèle +0x99 & 7 == 6
+IS_MODEL_A_VEHICLE=0x4460540       # sûr : infos modèle +0x99 & 7 == 5
+IS_MODEL_VALID=0x44605a0           # sûr
+REQUEST_MODEL=0x4460770            # sûr : (modèle u64), demande au gestionnaire de ressources (module 0xf)
+
+# --- Véhicules (groupe 0x4a7e1c0-0x4a97cd0)
+GET_CLOSEST_VEHICLE=0x4a85a50      # sûr : (vecteur position, rayon, modèle u64, drapeaux) -> véhicule ; recherche spatiale 0x144aad680 (mode 0)
+GET_CLOSEST_VEHICLE_XYZ=0x4a85ad0  # probable : (x, y, z, rayon, modèle) -> véhicule, forme GTA V
+GET_VEHICLE_CLASS_FROM_NAME=0x4a86280 # sûr : (modèle) -> classe (infos +0x3da & 0x1f)
+# Création : asynchrone dans GTA VI. 0x4a80260 (14 cases : structure de 12 cases {modèle, libellé, 0, (0,-1),
+# position, cap, drapeaux...}, u64, entier) enregistre une demande (0x1407920b0, rappels 0x144ab8e10/8e60/8fc0)
+# et renvoie l'adresse de son suivi, pas un véhicule. 0x4a801f0 (8 cases) est sa voisine. Non utilisées.

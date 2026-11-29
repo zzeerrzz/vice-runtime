@@ -12,7 +12,12 @@
 //! thread that runs the scripts. Its first five bytes are a `jmp` to the
 //! body at `0xb1ae10`, followed by eleven `int3`: we put an absolute jump to
 //! [`update`] in those sixteen bytes, and [`update`] calls the body itself.
-//! Script commands called from there run where the title's own scripts run.
+//! It reads the keys once a frame; it does not call commands: no script runs
+//! on its thread at that point, and some commands want one.
+//!
+//! **Where our commands run.** The interpreter's call site of commands is
+//! hooked (`trace`): after a script's own command returns, [`pump`] runs the
+//! menu's commands, at most once a frame, on that script's thread.
 //!
 //! **Script commands.** A command is a function `fn(&mut NativeContext)`.
 //! GTA VI's context is not GTA V's `scrNativeCallContext`: it is a pointer
@@ -40,10 +45,19 @@
 //! commands it calls without reading all memory on the game's thread.
 //!
 //! Keys, while our window has the focus and the F1 menu is closed:
-//! F5 god mode on/off, F6 a car in front of the player.
+//! F5 god mode on/off (`SET_ENTITY_PROOFS` all on, health kept at its
+//! maximum; works in game, 29/11), F6 a car five metres ahead (`REQUEST_MODEL`, then
+//! `CREATE_VEHICLE` until it gives one; not known yet: GTA VI makes vehicles
+//! asynchronously, through a request, see `victory-natives.txt`; model `VICTORY_MODS_CAR`, 64-bit hex,
+//! else the vehicle F7 chose), F7 reads every vehicle of the model registry
+//! the first time (`models`, also `VICTORY_MODS_MODELS=<seconds>`), then
+//! steps through them.
+//! Identifiers of entities and vectors take two slots in GTA VI ([`Call::handle`],
+//! [`Call::vector`]); models are 64-bit hashes.
 
 #![cfg(windows)]
 
+mod models;
 mod sampler;
 mod trace;
 
@@ -52,7 +66,7 @@ pub use trace::NativeCtx as NativeContext;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -60,7 +74,7 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
     VirtualProtect, VirtualQuery,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F5, VK_F6};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F5, VK_F6, VK_F7};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 /// `CTheScripts`'s update and its body, as RVAs of v1.0.2.1.
@@ -101,6 +115,30 @@ impl Call {
     pub fn boolean(self, v: bool) -> Call {
         self.int(v as i32)
     }
+    /// A raw 8-byte slot (GTA VI's model hashes are 64-bit).
+    pub fn word(mut self, v: u64) -> Call {
+        self.args[self.count] = v;
+        self.count += 1;
+        self
+    }
+    /// An entity, a player's character or a vehicle: 16 bytes, two slots in GTA VI.
+    pub fn handle(self, h: Handle) -> Call {
+        self.word(h[0]).word(h[1])
+    }
+    /// A vector: four floats packed in two slots (x, y | z, w), as GTA VI's scripts pass them.
+    pub fn vector(self, v: [f32; 4]) -> Call {
+        let lo = v[0].to_bits() as u64 | (v[1].to_bits() as u64) << 32;
+        let hi = v[2].to_bits() as u64 | (v[3].to_bits() as u64) << 32;
+        self.word(lo).word(hi)
+    }
+}
+
+/// An entity's identifier in GTA VI's scripts: 16 bytes (a key, then type, index and serial).
+pub type Handle = [u64; 2];
+
+/// The four floats of a vector result (two slots).
+fn floats(r: &[u64; 4]) -> [f32; 4] {
+    [f32::from_bits(r[0] as u32), f32::from_bits((r[0] >> 32) as u32), f32::from_bits(r[1] as u32), f32::from_bits((r[1] >> 32) as u32)]
 }
 
 /// The commands' addresses, read once from the file.
@@ -125,8 +163,9 @@ fn natives() -> &'static HashMap<String, usize> {
     })
 }
 
-/// Calls the command `name` with `call`'s arguments, on the title's thread
-/// (only from [`update`]). `None` if its address is not known.
+/// Calls the command `name` with `call`'s arguments. Only from [`pump`]: on a
+/// thread running a script, right after one of its own commands, so the
+/// command finds a running script as it expects. `None` if its address is not known.
 fn invoke(name: &str, mut call: Call) -> Option<[u64; 4]> {
     let rva = *natives().get(name)?;
     let base = BASE.load(Ordering::Acquire);
@@ -149,9 +188,8 @@ pub fn attach(base: usize) {
         return;
     }
     BASE.store(base, Ordering::Release);
-    if std::env::var("VICTORY_MODS_TRACE").ok().as_deref() == Some("1") {
-        trace::attach(base);
-    }
+    // The commands' call site: where our own commands run (`pump`), and the trace if asked for.
+    trace::attach(base, std::env::var("VICTORY_MODS_TRACE").ok().as_deref() == Some("1"));
     let site = (base + UPDATE) as *mut u8;
     // SAFETY: the title's image is mapped; we read 16 bytes of its code.
     let found = unsafe { std::slice::from_raw_parts(site, 16) };
@@ -184,12 +222,47 @@ struct State {
     first: Option<Instant>,
     scanned: bool,
     god: bool,
-    keys: [bool; 2],
+    /// The models have been read (or are being read) once.
+    models: bool,
+    keys: [bool; 3],
 }
 
 fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(State { first: None, scanned: false, god: false, keys: [false; 2] }))
+    S.get_or_init(|| Mutex::new(State { first: None, scanned: false, god: false, models: false, keys: [false; 3] }))
+}
+
+/// The vehicles of the model registry (`models`), and the one F6 makes.
+static VEHICLES: Mutex<Vec<models::Model>> = Mutex::new(Vec::new());
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+
+/// Reads the registry on a thread of ours (only reads; the scripts' thread
+/// is not held up, as the title kills itself when it is held for seconds).
+fn read_models() {
+    let _ = std::thread::Builder::new().name("victory-mods-models".into()).spawn(|| {
+        let vehicles = models::dump();
+        *VEHICLES.lock().unwrap_or_else(|e| e.into_inner()) = vehicles;
+        CURRENT.store(0, Ordering::Release);
+        show_current();
+    });
+}
+
+/// F7 after the first: the next vehicle of the registry.
+fn step_vehicle() {
+    let count = VEHICLES.lock().unwrap_or_else(|e| e.into_inner()).len();
+    if count != 0 {
+        CURRENT.store((CURRENT.load(Ordering::Acquire) + 1) % count, Ordering::Release);
+        show_current();
+    }
+}
+
+fn show_current() {
+    let vehicles = VEHICLES.lock().unwrap_or_else(|e| e.into_inner());
+    let at = CURRENT.load(Ordering::Acquire);
+    if let Some(m) = vehicles.get(at) {
+        let texts: Vec<&str> = m.texts.iter().map(|(_, t)| t.as_str()).collect();
+        tracing::info!(at, of = vehicles.len(), model = format_args!("{:#x}", m.hash), class = m.class, label = format_args!("{:#x}", m.label), texts = ?texts, "mods: vehicle for F6");
+    }
 }
 
 /// Our window has the focus (so keys are meant for the game).
@@ -225,24 +298,29 @@ extern "system" fn update() {
         }
         let menu = crate::menu_takes_input();
         let focus = !menu && focused();
-        let [mut f5, mut f6] = s.keys;
+        let [mut f5, mut f6, mut f7] = s.keys;
         let god = focus && pressed(VK_F5, &mut f5);
         let car = focus && pressed(VK_F6, &mut f6);
-        s.keys = [f5, f6];
+        let next = focus && pressed(VK_F7, &mut f7);
+        s.keys = [f5, f6, f7];
+        let timed = std::env::var("VICTORY_MODS_MODELS").ok().and_then(|v| v.parse::<u64>().ok()).is_some_and(|after| first.elapsed().as_secs() >= after);
+        if !s.models && (next || timed) {
+            s.models = true;
+            read_models();
+        } else if next {
+            step_vehicle();
+        }
         if god {
             s.god = !s.god;
+            GOD.store(s.god, Ordering::Release);
+            GOD_CHANGED.store(true, Ordering::Release);
             tracing::info!(on = s.god, "mods: god mode");
         }
-        if s.god {
-            god_mode(true);
-        } else if god {
-            god_mode(false);
-        }
         if car {
-            spawn_car();
+            CAR_WANTED.store(true, Ordering::Release);
         }
-        try_pending_car();
     }
+    FRAME.fetch_add(1, Ordering::AcqRel);
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: the body the replaced jump went to.
     let body: extern "system" fn() = unsafe { std::mem::transmute(base + UPDATE_BODY) };
@@ -259,23 +337,58 @@ extern "system" fn update() {
 static SCRIPT_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
 
-/// The player's character, by the commands (`PLAYER_PED_ID`).
-fn player_ped() -> Option<i32> {
-    invoke("PLAYER_PED_ID", Call::new()).map(|r| r[0] as i32)
-}
+/// What the keys asked for (on the update's thread), done by [`pump`] on a script's thread.
+static GOD: AtomicBool = AtomicBool::new(false);
+static GOD_CHANGED: AtomicBool = AtomicBool::new(false);
+static CAR_WANTED: AtomicBool = AtomicBool::new(false);
+/// `CTheScripts` updates seen, and the last one [`pump`] ran in.
+static FRAME: AtomicU64 = AtomicU64::new(0);
+static PUMPED: AtomicU64 = AtomicU64::new(0);
 
-/// God mode: the player and the character take no damage. Done every frame
-/// while on, as a script may turn it off.
-fn god_mode(on: bool) {
-    if invoke("PLAYER_ID", Call::new())
-        .and_then(|r| invoke("SET_PLAYER_INVINCIBLE", Call::new().int(r[0] as i32).boolean(on)))
-        .is_some()
-    {
+/// Our commands, at most once a frame. Called from the commands' call site
+/// (`trace`), right after a script's own command returned: on that script's
+/// thread, while its VM is the running one (TLS +0x1478). Some commands note
+/// the running script (`REQUEST_MODEL` keeps its requests per script); from
+/// [`update`], where no script runs, they would find none.
+fn pump() {
+    let frame = FRAME.load(Ordering::Acquire);
+    if frame == 0 || PUMPED.load(Ordering::Relaxed) == frame || PUMPED.swap(frame, Ordering::AcqRel) == frame {
         return;
     }
-    // Without the player's command, the character's.
-    if let Some(ped) = player_ped() {
-        invoke("SET_ENTITY_INVINCIBLE", Call::new().int(ped).boolean(on));
+    let god = GOD.load(Ordering::Acquire);
+    if GOD_CHANGED.swap(false, Ordering::AcqRel) || god {
+        god_mode(god);
+    }
+    if CAR_WANTED.swap(false, Ordering::AcqRel) {
+        spawn_car();
+    }
+    try_pending_car();
+}
+
+/// The player's character (`PLAYER_PED_ID`), if there is one.
+fn player_ped() -> Option<Handle> {
+    invoke("PLAYER_PED_ID", Call::new()).map(|r| [r[0], r[1]]).filter(|h| h[0] != 0)
+}
+
+/// God mode: every protection of the character's damage component
+/// (`SET_ENTITY_PROOFS`, whose eight booleans GTA VI packs in a mask) and its
+/// health back to its maximum. Every frame while on, as a script may undo it;
+/// once, everything off, when turned off.
+fn god_mode(on: bool) {
+    let Some(ped) = player_ped() else { return };
+    invoke("SET_ENTITY_PROOFS", Call::new().handle(ped).int(if on { 0xff } else { 0 }).boolean(on));
+    if !on {
+        return;
+    }
+    let health = invoke("GET_ENTITY_HEALTH", Call::new().handle(ped)).map(|r| r[0] as i32);
+    let max = invoke("GET_ENTITY_MAX_HEALTH", Call::new().handle(ped)).map(|r| r[0] as i32);
+    // A dead character is left alone.
+    if let (Some(health), Some(max)) = (health, max)
+        && max > 0
+        && (1..max).contains(&health)
+    {
+        // As the scripts call it: no instigator, then true, false.
+        invoke("SET_ENTITY_HEALTH", Call::new().handle(ped).int(max).handle([0, 0]).boolean(true).boolean(false));
     }
 }
 
@@ -292,45 +405,59 @@ pub fn joaat(name: &str) -> u32 {
     h.wrapping_add(h << 15)
 }
 
-/// A car five metres in front of the player. The model is asked for here and
-/// the car made on a later frame, once it is loaded (`HAS_MODEL_LOADED`).
-fn spawn_car() {
-    let model = std::env::var("VICTORY_MODS_CAR").unwrap_or_else(|_| "police".into());
-    let hash = joaat(&model);
-    let Some(ped) = player_ped() else {
-        tracing::warn!("mods: PLAYER_PED_ID not known, no car");
-        return;
-    };
-    invoke("REQUEST_MODEL", Call::new().uint(hash));
-    PENDING_CAR.lock().unwrap_or_else(|e| e.into_inner()).replace((hash, ped, Instant::now()));
+/// The model F6 makes: `VICTORY_MODS_CAR` (a 64-bit model hash, hex; GTA VI
+/// names its models by 64-bit hashes, see `GET_ENTITY_MODEL`), else a car
+/// model the scripts tested (`IS_THIS_MODEL_A_*`) in the trace of 29/11.
+fn car_model() -> u64 {
+    if let Some(model) = std::env::var("VICTORY_MODS_CAR").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()) {
+        return model;
+    }
+    // The vehicle F7 chose, once the registry is read.
+    let vehicles = VEHICLES.lock().unwrap_or_else(|e| e.into_inner());
+    vehicles.get(CURRENT.load(Ordering::Acquire)).map_or(0xfa7e_8f53_2979_07dc, |m| m.hash)
 }
 
-static PENDING_CAR: Mutex<Option<(u32, i32, Instant)>> = Mutex::new(None);
+/// F6: the model is asked for (`REQUEST_MODEL`); [`try_pending_car`] then
+/// tries to make the car every frame, for ten seconds.
+fn spawn_car() {
+    let model = car_model();
+    if invoke("REQUEST_MODEL", Call::new().word(model)).is_none() {
+        tracing::warn!("mods: REQUEST_MODEL not known, no car");
+        return;
+    }
+    tracing::info!(model = format_args!("{model:#x}"), "mods: car asked for");
+    *PENDING_CAR.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, Instant::now()));
+}
 
+static PENDING_CAR: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+
+/// A car five metres in front of the player, once `CREATE_VEHICLE` gives one:
+/// its identifier stays null while the model is not loaded (`HAS_MODEL_LOADED`
+/// is not known yet on GTA VI).
 fn try_pending_car() {
-    let mut pending = PENDING_CAR.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((hash, ped, since)) = *pending else { return };
+    let Ok(mut pending) = PENDING_CAR.try_lock() else { return };
+    let Some((model, since)) = *pending else { return };
     if since.elapsed().as_secs() > 10 {
-        tracing::warn!(model = format_args!("{hash:#x}"), "mods: model not loaded in 10 s, no car");
+        tracing::warn!(model = format_args!("{model:#x}"), "mods: no car made in 10 s");
         *pending = None;
         return;
     }
-    let loaded = invoke("HAS_MODEL_LOADED", Call::new().uint(hash)).is_some_and(|r| r[0] as u32 & 0xff != 0);
-    if !loaded {
+    let Some(ped) = player_ped() else { return };
+    let Some(at) = invoke("GET_ENTITY_COORDS", Call::new().handle(ped).boolean(true)) else { return };
+    let [x, y, z, _] = floats(&at);
+    // GTA VI's headings are radians; ahead is (-sin, cos), as in GTA V.
+    let heading = invoke("GET_ENTITY_HEADING", Call::new().handle(ped)).map(|r| f32::from_bits(r[0] as u32)).unwrap_or(0.0);
+    let (s, c) = heading.sin_cos();
+    let at = [x - 5.0 * s, y + 5.0 * c, z, 0.0];
+    let Some(car) = invoke("CREATE_VEHICLE", Call::new().vector(at).float(heading).word(model).int(0)) else {
+        tracing::warn!("mods: CREATE_VEHICLE not known, no car");
+        *pending = None;
         return;
+    };
+    if car[0] != 0 {
+        tracing::info!(car = format_args!("{:#x} {:#x}", car[0], car[1]), at = ?at, "mods: car made");
+        *pending = None;
     }
-    // GET_ENTITY_COORDS returns a vector: x, y, z as 8-byte slots.
-    let Some(at) = invoke("GET_ENTITY_COORDS", Call::new().int(ped).boolean(true)) else { return };
-    let (x, y, z) = (f32::from_bits(at[0] as u32), f32::from_bits(at[1] as u32), f32::from_bits(at[2] as u32));
-    let heading = invoke("GET_ENTITY_HEADING", Call::new().int(ped)).map(|r| f32::from_bits(r[0] as u32)).unwrap_or(0.0);
-    let (s, c) = heading.to_radians().sin_cos();
-    let car = invoke(
-        "CREATE_VEHICLE",
-        Call::new().uint(hash).float(x - 5.0 * s).float(y + 5.0 * c).float(z).float(heading).boolean(false).boolean(false),
-    );
-    invoke("SET_MODEL_AS_NO_LONGER_NEEDED", Call::new().uint(hash));
-    tracing::info!(car = ?car.map(|r| r[0] as i32), "mods: car made");
-    *pending = None;
 }
 
 /// The shortest run of code pointers the v2 search writes (`.runs.txt`).

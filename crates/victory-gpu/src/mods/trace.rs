@@ -20,6 +20,10 @@
 //! point to and the calling program's id of a few calls. Nothing else of
 //! the title is written; the bytes are checked first and nothing is done on
 //! another build.
+//!
+//! **Our commands.** The call site is put in place whenever `VICTORY_MODS=1`,
+//! traced or not: after each command it also calls `mods::pump`, which runs
+//! the menu's commands at most once a frame, there, on a script's thread.
 
 use std::io::Write as _;
 use std::sync::OnceLock;
@@ -118,8 +122,9 @@ unsafe extern "C" {
     fn stub();
 }
 
-/// Puts the trace in place (from `mods::attach`, before the title runs).
-pub(super) fn attach(base: usize) {
+/// Puts the call site in place (from `mods::attach`, before the title runs),
+/// and the trace if `traced`.
+pub(super) fn attach(base: usize, traced: bool) {
     let site = (base + SITE) as *mut u8;
     let slot = (base + SLOT) as *mut u8;
     // SAFETY: the title's image is mapped; 14 and 8 bytes of its code are read.
@@ -128,8 +133,10 @@ pub(super) fn attach(base: usize) {
         tracing::warn!(site = ?found, slot = ?padding, "mods trace: not the build it was made for, left off");
         return;
     }
-    // SAFETY: atomics are valid zeroed.
-    TABLE.get_or_init(|| unsafe { Box::<[Entry]>::new_zeroed_slice(CAP).assume_init() });
+    if traced {
+        // SAFETY: atomics are valid zeroed.
+        TABLE.get_or_init(|| unsafe { Box::<[Entry]>::new_zeroed_slice(CAP).assume_init() });
+    }
     let call_at = site as usize + 8;
     let disp = (slot as usize as i64 - (call_at as i64 + 6)) as i32;
     let mut call = [0xffu8, 0x15, 0, 0, 0, 0];
@@ -151,7 +158,10 @@ pub(super) fn attach(base: usize) {
         std::ptr::copy_nonoverlapping(call.as_ptr(), call_at as *mut u8, 6);
         VirtualProtect((call_at as *mut u8).cast(), 6, old, &mut old);
     }
-    tracing::info!(at = format_args!("{:#x}", call_at), "mods trace: script commands traced");
+    tracing::info!(at = format_args!("{:#x}", call_at), traced, "mods: commands' call site hooked");
+    if !traced {
+        return;
+    }
     let path = std::env::var_os("VICTORY_MODS_TRACE_FILE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "victory-native-trace.txt".into());
@@ -185,7 +195,7 @@ fn entry(table: &[Entry], rva: u32) -> Option<&Entry> {
 }
 
 /// Copies `N` bytes at `at` if they can be read (never faults).
-fn read<const N: usize>(at: u64) -> Option<[u8; N]> {
+pub(super) fn read<const N: usize>(at: u64) -> Option<[u8; N]> {
     if !(0x10000..0x7fff_ffff_0000).contains(&at) {
         return None;
     }
@@ -201,7 +211,7 @@ fn read_u64(at: u64) -> Option<u64> {
 }
 
 /// Printable text of at least two characters at `at`, as three words.
-fn text_at(at: u64) -> Option<[u64; STR]> {
+pub(super) fn text_at(at: u64) -> Option<[u64; STR]> {
     let buf = read::<24>(at)?;
     let len = buf.iter().position(|&b| b == 0).unwrap_or(24);
     if len < 2 || !buf[..len].iter().all(|b| (0x20..0x7f).contains(b)) {
@@ -231,6 +241,12 @@ fn script_id() -> u32 {
 
 /// After every command the scripts call (from [`stub`], on their thread).
 extern "C" fn trace_post(native: usize, ctx: *const NativeCtx) {
+    record(native, ctx);
+    super::pump();
+}
+
+/// The trace's part of [`trace_post`] (nothing without `VICTORY_MODS_TRACE=1`).
+fn record(native: usize, ctx: *const NativeCtx) {
     let Some(table) = TABLE.get() else { return };
     TOTAL.fetch_add(1, Ordering::Relaxed);
     let rva = native.wrapping_sub(BASE.load(Ordering::Relaxed));
