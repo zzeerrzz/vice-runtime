@@ -43,6 +43,8 @@ pub(super) struct Model {
     /// Vehicles only: class (+0x3da) and the display name's label hash (+0x118).
     pub class: u8,
     pub label: u32,
+    /// Vehicles only: the make's text label (+0x11C, viper `vehicle_model::MAKE_LABEL`).
+    pub make: u32,
     /// Vehicles only: printable texts found in the info (offset, text; `*` when through a pointer).
     pub texts: Vec<(u16, String)>,
 }
@@ -84,10 +86,11 @@ pub(super) fn all() -> Vec<Model> {
             }
             let Some(info) = u64_at(slots + u64::from(index) * u64::from(stride)).filter(|&i| i != 0) else { continue };
             let kind = read::<1>(info + 0x99).map_or(0, |[k]| k & 7);
-            let mut model = Model { hash, index, info, kind, class: 0, label: 0, texts: Vec::new() };
+            let mut model = Model { hash, index, info, kind, class: 0, label: 0, make: 0, texts: Vec::new() };
             if kind == VEHICLE {
                 model.class = read::<1>(info + 0x3da).map_or(0, |[c]| c & 0x1f);
                 model.label = u32_at(info + 0x118).unwrap_or(0);
+                model.make = u32_at(info + 0x11c).unwrap_or(0);
                 model.texts = texts(info);
             }
             out.push(model);
@@ -139,7 +142,7 @@ pub(super) fn dump() -> Vec<Model> {
     if let Ok(mut out) = std::fs::File::create(&path) {
         let _ = writeln!(
             out,
-            "# {} models, {} vehicles, {} peds; vehicle lines: hash64 index class label(+0x118) hash-check texts(offset:text)",
+            "# {} models, {} vehicles, {} peds; vehicle lines: hash64 index class label(+0x118) make(+0x11c) hash-check texts(offset:text)",
             models.len(),
             vehicles.len(),
             peds
@@ -147,7 +150,7 @@ pub(super) fn dump() -> Vec<Model> {
         for m in &vehicles {
             let check = u64_at(m.info + 0x60).map_or("?", |h| if h == m.hash { "ok" } else { "differs" });
             let texts: Vec<String> = m.texts.iter().map(|(o, t)| format!("{o:#x}:{t}")).collect();
-            let _ = writeln!(out, "{:#018x} {} {} {:#010x} {} {}", m.hash, m.index, m.class, m.label, check, texts.join(" | "));
+            let _ = writeln!(out, "{:#018x} {} {} {:#010x} {:#010x} {} {}", m.hash, m.index, m.class, m.label, m.make, check, texts.join(" | "));
         }
     }
     tracing::info!(file = %path.display(), models = models.len(), vehicles = vehicles.len(), peds, "mods: models written");

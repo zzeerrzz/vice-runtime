@@ -238,6 +238,20 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// The mod menu's no clip (`victory_gpu::NOCLIP_ACTIVE`): the pad is noted for it (the
+/// keyboard comes in through the same pad), then its left stick and triggers are kept
+/// from the title, which would otherwise walk or drive while it flies.
+fn noclip_filter(mut pad: PadState) -> PadState {
+    victory_gpu::set_noclip_input([pad.left_x, pad.left_y, pad.left_trigger, pad.right_trigger]);
+    if victory_gpu::NOCLIP_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        pad.left_x = 0.0;
+        pad.left_y = 0.0;
+        pad.left_trigger = 0.0;
+        pad.right_trigger = 0.0;
+    }
+    pad
+}
+
 /// Two pads as one: buttons of both, and of each axis and trigger the one
 /// pushed further.
 fn merged(a: PadState, b: PadState) -> PadState {
@@ -603,16 +617,16 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = noclip_filter(pads.into_iter().flatten().fold(fallback(&keys), merged));
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+            self.update(devices, slot, pad.map(noclip_filter).map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(noclip_filter(fallback(&keys))));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events

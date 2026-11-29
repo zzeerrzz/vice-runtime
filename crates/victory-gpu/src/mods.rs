@@ -46,9 +46,9 @@
 //!
 //! Keys, while our window has the focus and the F1 menu is closed:
 //! F5 god mode on/off (`SET_ENTITY_PROOFS` all on, health kept at its
-//! maximum; works in game, 29/11), F6 a car five metres ahead (`REQUEST_MODEL`, then
-//! `CREATE_VEHICLE` until it gives one; not known yet: GTA VI makes vehicles
-//! asynchronously, through a request, see `victory-natives.txt`; model `VICTORY_MODS_CAR`, 64-bit hex,
+//! maximum; works in game, 29/11), F6 a vehicle five metres ahead (asked
+//! for from the title's creation queue, `spawn`, then found with
+//! `GET_CLOSEST_VEHICLE`; model `VICTORY_MODS_CAR`, 64-bit hex,
 //! else the vehicle F7 chose), F7 reads every vehicle of the model registry
 //! the first time (`models`, also `VICTORY_MODS_MODELS=<seconds>`), then
 //! steps through them.
@@ -57,8 +57,11 @@
 
 #![cfg(windows)]
 
+mod actions;
 mod models;
+mod noclip;
 mod sampler;
+mod spawn;
 mod trace;
 
 pub use trace::NativeCtx as NativeContext;
@@ -224,23 +227,76 @@ struct State {
     god: bool,
     /// The models have been read (or are being read) once.
     models: bool,
+    /// The last on-disk vehicle catalog has been offered to Kaxus once.
+    catalog: bool,
     keys: [bool; 3],
 }
 
 fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(State { first: None, scanned: false, god: false, models: false, keys: [false; 3] }))
+    S.get_or_init(|| Mutex::new(State { first: None, scanned: false, god: false, models: false, catalog: false, keys: [false; 3] }))
 }
 
 /// The vehicles of the model registry (`models`), and the one F6 makes.
 static VEHICLES: Mutex<Vec<models::Model>> = Mutex::new(Vec::new());
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 
+/// Gives the menu the previous run's registry immediately. The live registry
+/// is still read later; this cache only prevents an empty vehicle page during
+/// the title's warm-up period.
+fn read_cached_vehicle_catalog() {
+    let path = std::env::var_os("VICTORY_MODS_MODELS_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "victory-vehicle-models.txt".into());
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let mut catalog = Vec::new();
+    for line in text.lines().filter(|line| !line.trim_start().starts_with('#')) {
+        let mut fields = line.split_whitespace();
+        let (Some(hash), Some(_index), Some(class), Some(label)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        // The make's label (+0x11C) since the names came in; older files have none.
+        let make = fields.next().and_then(|f| f.strip_prefix("0x")).and_then(|f| u32::from_str_radix(f, 16).ok()).unwrap_or(0);
+        let (Ok(hash), Ok(class_index), Ok(label)) = (
+            u64::from_str_radix(hash.trim_start_matches("0x"), 16),
+            class.parse::<u8>(),
+            u32::from_str_radix(label.trim_start_matches("0x"), 16),
+        ) else {
+            continue;
+        };
+        catalog.push(crate::kaxus::VehicleCatalogEntry {
+            hash,
+            label,
+            class_index,
+            name: actions::vehicle_display_name(label, make)
+                .unwrap_or_else(|| format!("Vehicle {:03}  ·  {:016X}", catalog.len() + 1, hash)),
+        });
+    }
+    if !catalog.is_empty() {
+        crate::kaxus::set_vehicle_catalog(&catalog);
+        tracing::info!(file = %path.display(), vehicles = catalog.len(), "kaxus menu: cached vehicle catalog sent");
+    }
+}
+
 /// Reads the registry on a thread of ours (only reads; the scripts' thread
 /// is not held up, as the title kills itself when it is held for seconds).
 fn read_models() {
     let _ = std::thread::Builder::new().name("victory-mods-models".into()).spawn(|| {
         let vehicles = models::dump();
+        let catalog: Vec<crate::kaxus::VehicleCatalogEntry> = vehicles
+            .iter()
+            .enumerate()
+            .map(|(i, model)| crate::kaxus::VehicleCatalogEntry {
+                hash: model.hash,
+                label: model.label,
+                class_index: model.class,
+                name: actions::vehicle_display_name(model.label, model.make)
+                    .unwrap_or_else(|| format!("Vehicle {:03}  ·  {:016X}", i + 1, model.hash)),
+            })
+            .collect();
+        crate::kaxus::set_vehicle_catalog(&catalog);
         *VEHICLES.lock().unwrap_or_else(|e| e.into_inner()) = vehicles;
         CURRENT.store(0, Ordering::Release);
         show_current();
@@ -289,6 +345,12 @@ fn pressed(vk: u16, was: &mut bool) -> bool {
 extern "system" fn update() {
     if let Ok(mut s) = state().try_lock() {
         let first = *s.first.get_or_insert_with(Instant::now);
+        if !s.catalog {
+            s.catalog = true;
+            let _ = std::thread::Builder::new()
+                .name("victory-mods-catalog".into())
+                .spawn(read_cached_vehicle_catalog);
+        }
         if !s.scanned
             && let Some(after) = std::env::var("VICTORY_MODS_DISCOVER").ok().and_then(|v| v.parse::<u64>().ok())
             && first.elapsed().as_secs() >= after
@@ -313,7 +375,6 @@ extern "system" fn update() {
         if god {
             s.god = !s.god;
             GOD.store(s.god, Ordering::Release);
-            GOD_CHANGED.store(true, Ordering::Release);
             tracing::info!(on = s.god, "mods: god mode");
         }
         if car {
@@ -339,8 +400,10 @@ static IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
 
 /// What the keys asked for (on the update's thread), done by [`pump`] on a script's thread.
 static GOD: AtomicBool = AtomicBool::new(false);
-static GOD_CHANGED: AtomicBool = AtomicBool::new(false);
+static APPLIED_GOD: AtomicBool = AtomicBool::new(false);
+static APPLIED_NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 static CAR_WANTED: AtomicBool = AtomicBool::new(false);
+static APPLIED_VEHICLE_GOD: AtomicBool = AtomicBool::new(false);
 /// `CTheScripts` updates seen, and the last one [`pump`] ran in.
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static PUMPED: AtomicU64 = AtomicU64::new(0);
@@ -355,12 +418,100 @@ fn pump() {
     if frame == 0 || PUMPED.load(Ordering::Relaxed) == frame || PUMPED.swap(frame, Ordering::AcqRel) == frame {
         return;
     }
-    let god = GOD.load(Ordering::Acquire);
-    if GOD_CHANGED.swap(false, Ordering::AcqRel) || god {
+    const MENU_GOD_MODE: u32 = 1 << 0;
+    let menu_options = crate::kaxus::gameplay_options();
+    let god = GOD.load(Ordering::Acquire) || menu_options & MENU_GOD_MODE != 0;
+    let was_god = APPLIED_GOD.swap(god, Ordering::AcqRel);
+    if was_god != god {
+        tracing::info!(on = god, from_menu = menu_options & MENU_GOD_MODE != 0, "mods: effective god mode");
+    }
+    if was_god != god || god {
         god_mode(god);
+    }
+    const MENU_NEVER_WANTED: u32 = 1 << 1;
+    let never_wanted_on = menu_options & MENU_NEVER_WANTED != 0;
+    let was_never_wanted = APPLIED_NEVER_WANTED.swap(never_wanted_on, Ordering::AcqRel);
+    if was_never_wanted != never_wanted_on {
+        tracing::info!(on = never_wanted_on, "mods: never wanted");
+    }
+    if never_wanted_on || was_never_wanted {
+        never_wanted(never_wanted_on, was_never_wanted != never_wanted_on);
+    }
+    const MENU_VEHICLE_GOD: u32 = 1 << 2;
+    const MENU_REPAIR: u32 = 1 << 3;
+    let vehicle_god_on = menu_options & MENU_VEHICLE_GOD != 0;
+    let was_vehicle_god = APPLIED_VEHICLE_GOD.swap(vehicle_god_on, Ordering::AcqRel);
+    if was_vehicle_god != vehicle_god_on {
+        tracing::info!(on = vehicle_god_on, "mods: vehicle god mode");
+    }
+    if vehicle_god_on || was_vehicle_god {
+        actions::vehicle_god_mode(vehicle_god_on);
+    }
+    if menu_options & MENU_REPAIR != 0 {
+        repair_vehicle();
+    }
+    const MENU_AUTO_REPAIR: u32 = 1 << 4;
+    if menu_options & MENU_AUTO_REPAIR != 0 {
+        actions::auto_repair();
+    }
+    // No clip: bit 5, its speed (x1000) in bits 16-31 (Sandbox::GameplayOptions).
+    const MENU_NOCLIP: u32 = 1 << 5;
+    let noclip_speed = match menu_options >> 16 {
+        0 => noclip::SPEED_DEFAULT,
+        thousandths => thousandths as f32 / 1000.0,
+    };
+    noclip::tick(menu_options & MENU_NOCLIP != 0, noclip_speed);
+    // Self > Keep Player Clean (bit 6), Vehicle > Keep Vehicle Clean (bit 7) twice a second;
+    // Bulletproof Tyres (bit 8) and Handling > Engine Boost (bit 9) when they or the vehicle change.
+    const MENU_KEEP_CLEAN: u32 = 1 << 6;
+    const MENU_KEEP_VEHICLE_CLEAN: u32 = 1 << 7;
+    const MENU_BULLETPROOF_TYRES: u32 = 1 << 8;
+    const MENU_ENGINE_BOOST: u32 = 1 << 9;
+    if frame % 30 == 0 {
+        if menu_options & MENU_KEEP_CLEAN != 0 {
+            actions::clean_player();
+        }
+        if menu_options & MENU_KEEP_VEHICLE_CLEAN != 0 {
+            actions::clean_vehicle();
+        }
+    }
+    if frame % 15 == 0 {
+        actions::bulletproof_tyres(menu_options & MENU_BULLETPROOF_TYRES != 0);
+        let multiplier = crate::kaxus::gameplay_value(crate::kaxus::value::ENGINE_MULTIPLIER).unwrap_or(1.5);
+        actions::engine_boost(menu_options & MENU_ENGINE_BOOST != 0, multiplier);
+    }
+    // The vehicle the character sits in, logged when it changes (the vehicle pages depend on it).
+    static SEATED: AtomicUsize = AtomicUsize::new(0);
+    let seated = seated_vehicle();
+    if SEATED.swap(seated, Ordering::AcqRel) != seated {
+        let handle = current_vehicle();
+        let entity = handle.map(entity_of).unwrap_or(0);
+        tracing::info!(
+            vehicle = format_args!("{seated:#x}"),
+            handle = ?handle.map(|h| format!("{:#x} {:#x}", h[0], h[1])),
+            entity = format_args!("{entity:#x}"),
+            "mods: seated vehicle changed (component +2200, then GET_PLAYER_VEHICLE's handle and entity)"
+        );
+        // The editor reads the vehicle by itself, as YimMenu's does: its parts on getting in,
+        // an empty list on getting out.
+        actions::vehicle_refresh();
+    }
+    // The menu's queued commands (a few a frame), then what runs every frame.
+    for _ in 0..8 {
+        let Some(command) = crate::kaxus::take_command() else { break };
+        actions::run(command);
+    }
+    actions::preview_tick();
+    actions::dressing_tick();
+    actions::money_tick();
+    if frame % 120 == 0 {
+        actions::weapons_send_once();
     }
     if CAR_WANTED.swap(false, Ordering::AcqRel) {
         spawn_car();
+    }
+    if let Some(model) = crate::kaxus::take_vehicle_spawn() {
+        spawn_car_model(model);
     }
     try_pending_car();
 }
@@ -392,6 +543,175 @@ fn god_mode(on: bool) {
     }
 }
 
+/// viper: `PedVehicleComponent* (u32 entityId)`, without creating it: flags at +16 (0x20 =
+/// seated), the `CVehicle*` at +2200. `GET_VEHICLE_PED_IS_IN` (0x4bf4fc0) found no vehicle
+/// in game (29/11, run 19:44) while the player drove one.
+const PED_VEHICLE_COMPONENT: usize = 0x4dd_7540;
+const PED_VEHCOMP_FLAGS: usize = 16;
+const PED_VEHCOMP_IN_VEHICLE: u32 = 0x20;
+const PED_VEHCOMP_VEHICLE: usize = 2200;
+/// `void MakeScriptHandle(CEntity*, u32 out[4], i32)`: the title's own maker of an entity's
+/// script handle (its vehicle-creation callback uses it, with 2).
+const HANDLE_OF_ENTITY: usize = 0x2a_6520;
+
+/// The `CVehicle*` the player's character sits in, 0 if none.
+fn seated_vehicle() -> usize {
+    let ped = local_ped();
+    if ped == 0 {
+        return 0;
+    }
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: the character's entity id, then the game's component lookup (null if none) and
+    // two fields of the component it returns (viper's layout for this exe).
+    unsafe {
+        let id = std::ptr::read_volatile((ped + 0x9c) as *const u32);
+        let component: extern "system" fn(u32) -> usize = std::mem::transmute(base + PED_VEHICLE_COMPONENT);
+        let comp = component(id);
+        if comp == 0 || std::ptr::read_volatile((comp + PED_VEHCOMP_FLAGS) as *const u32) & PED_VEHCOMP_IN_VEHICLE == 0 {
+            return 0;
+        }
+        std::ptr::read_volatile((comp + PED_VEHCOMP_VEHICLE) as *const usize)
+    }
+}
+
+/// An entity's script handle, as the title makes it.
+fn handle_of(entity: usize) -> Handle {
+    let base = BASE.load(Ordering::Acquire);
+    let mut words = [0u32; 4];
+    // SAFETY: the title's handle maker on a live entity, writing 16 bytes we own.
+    unsafe {
+        let make: unsafe extern "C" fn(u64, *mut [u32; 4], i32) = std::mem::transmute(base + HANDLE_OF_ENTITY);
+        make(entity as u64, &mut words, 2);
+    }
+    [u64::from(words[0]) | u64::from(words[1]) << 32, u64::from(words[2]) | u64::from(words[3]) << 32]
+}
+
+/// The vehicle the player's character sits in (not the last one), as a script handle. The
+/// component's flag says whether it sits in one; `GET_PLAYER_VEHICLE` (the vehicle the player
+/// is in, else the last one) names it. The component's +2200 is not the entity the handles
+/// name (run 21:02: +2200 = 0xdfc37d140 for the car made at 0xdfc37cb40, 0x600 further), so
+/// it is not compared; the handle made from it is only a fallback.
+fn current_vehicle() -> Option<Handle> {
+    let seated = seated_vehicle();
+    if seated == 0 {
+        return None;
+    }
+    invoke("GET_PLAYER_VEHICLE", Call::new())
+        .map(|r| [r[0], r[1]])
+        .filter(|h| h[0] != 0 && entity_of(*h) != 0)
+        .or_else(|| Some(handle_of(seated)).filter(|h| h[0] != 0 && entity_of(*h) != 0))
+}
+
+/// Repair (menu button): the game's full repair of the current vehicle (body, engine,
+/// parts: `Vehicle_RequestFix`, applied on the next frame), and its health to the maximum.
+fn repair_vehicle() {
+    let Some(car) = current_vehicle() else {
+        tracing::warn!("mods: repair asked, but the character is in no vehicle");
+        return;
+    };
+    let vehicle = entity_of(car);
+    if vehicle == 0 {
+        tracing::warn!(car = format_args!("{:#x} {:#x}", car[0], car[1]), "mods: repair asked, but the vehicle handle names nothing");
+        return;
+    }
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: the game's own full repair (viper `VEHICLE_REQUEST_FIX`), on a script's thread.
+    unsafe {
+        let fix: extern "system" fn(usize) = std::mem::transmute(base + VEHICLE_REQUEST_FIX);
+        fix(vehicle);
+    }
+    full_health(car);
+    actions::fix_tyres(car);
+    tracing::info!(car = format_args!("{:#x} {:#x}", car[0], car[1]), vehicle = format_args!("{vehicle:#x}"), "mods: vehicle repaired (Vehicle_RequestFix, tyres)");
+}
+
+/// An entity's health back to its maximum, as god mode does it for the character.
+fn full_health(entity: Handle) {
+    let health = invoke("GET_ENTITY_HEALTH", Call::new().handle(entity)).map(|r| r[0] as i32);
+    let max = invoke("GET_ENTITY_MAX_HEALTH", Call::new().handle(entity)).map(|r| r[0] as i32);
+    if let (Some(health), Some(max)) = (health, max)
+        && max > 0
+        && (1..max).contains(&health)
+    {
+        invoke("SET_ENTITY_HEALTH", Call::new().handle(entity).int(max).handle([0, 0]).boolean(true).boolean(false));
+    }
+}
+
+// Never wanted and repair: addresses from viper (https://github.com/viper-community/viper,
+// GPL-3.0-or-later, `reference/viper/viper-layout-game.rs`), written for this same exe
+// (1.0.2.1); all 245 of its sites were checked byte for byte against it.
+/// `CPed*` of the local player (`FindPlayerPed` 0x1404b0330 reads it).
+const LOCAL_PLAYER_PED: usize = 0xab5_6e38;
+/// `CWantedComp* GetWantedComponent(u32 entityId)`; the entity id is at `CPed + 0x9c`.
+const WANTED_COMPONENT: usize = 0xd0_1e10;
+/// Current wanted level (i32) in the wanted component.
+const WANTED_CURRENT_LEVEL: usize = 0x5f2c;
+/// `void Wanted_SetLevelForPed(CPed*, int, bool, bool, bool)`, as the script command: `(ped, 0, 1, 1, 1)`
+/// clears thoroughly (also the ped's group and the police tasks on it).
+const WANTED_SET_LEVEL: usize = 0x236_7480;
+/// `void Wanted_SetMaxLevel(int)`: 0 = no wanted point can be gained; the game's default is 6.
+const WANTED_SET_MAX_LEVEL: usize = 0x582_f080;
+const WANTED_MAX_LEVEL: i32 = 6;
+/// `void Vehicle_RequestFix(CVehicle*)`: the game's full repair, applied on the next frame.
+const VEHICLE_REQUEST_FIX: usize = 0x1d1_b1c0;
+/// Entity address of a script handle (16 bytes): `0x140350170`, the handle lookup
+/// (`0x1404372d0`) kept if the entity is of class `0xb1389614`, as `GET_ENTITY_HEADING` and the
+/// other entity commands resolve theirs (peds, vehicles, objects). `0x14526e340`, used until
+/// 29/11 21 h 25, checks class `0x94821659` (the ped commands' resolver): it gave 0 for every
+/// vehicle, so the editor, repair, vehicle god mode and the preview's moves found nothing.
+const ENTITY_OF_HANDLE: usize = 0x35_0170;
+
+/// The local player's `CPed*` (0 while there is none).
+fn local_ped() -> usize {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: a pointer-sized global of the title's data section.
+    unsafe { std::ptr::read_volatile((base + LOCAL_PLAYER_PED) as *const usize) }
+}
+
+/// Never wanted: when turned on, the maximum level to 0 and the level cleared; every
+/// frame, cleared again if it rose (a script may lift the maximum); when turned off,
+/// the maximum back to the game's default.
+fn never_wanted(on: bool, turned: bool) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: the title's functions (attach checks the exact image), called on a script's
+    // thread as the script commands call them.
+    unsafe {
+        let set_max: extern "system" fn(i32) = std::mem::transmute(base + WANTED_SET_MAX_LEVEL);
+        if turned {
+            set_max(if on { 0 } else { WANTED_MAX_LEVEL });
+        }
+        if !on {
+            return;
+        }
+        let ped = local_ped();
+        if ped == 0 {
+            return;
+        }
+        let component: extern "system" fn(u32) -> usize = std::mem::transmute(base + WANTED_COMPONENT);
+        let wanted = component(std::ptr::read_volatile((ped + 0x9c) as *const u32));
+        let level = if wanted != 0 { std::ptr::read_volatile((wanted + WANTED_CURRENT_LEVEL) as *const i32) } else { 0 };
+        if turned || level != 0 {
+            tracing::info!(level, turned, "mods: never wanted clears the wanted level");
+            let set_level: extern "system" fn(usize, i32, u8, u8, u8) = std::mem::transmute(base + WANTED_SET_LEVEL);
+            set_level(ped, 0, 1, 1, 1);
+        }
+    }
+}
+
+/// The entity address of a script handle (0 if it names nothing).
+fn entity_of(handle: Handle) -> usize {
+    let base = BASE.load(Ordering::Acquire);
+    let mut h = handle;
+    // SAFETY: the title's handle lookup, reading 16 bytes we own.
+    unsafe {
+        let of: extern "system" fn(*mut Handle) -> usize = std::mem::transmute(base + ENTITY_OF_HANDLE);
+        of(&mut h)
+    }
+}
+
 /// The joaat hash RAGE names models by.
 pub fn joaat(name: &str) -> u32 {
     let mut h: u32 = 0;
@@ -417,29 +737,16 @@ fn car_model() -> u64 {
     vehicles.get(CURRENT.load(Ordering::Acquire)).map_or(0xfa7e_8f53_2979_07dc, |m| m.hash)
 }
 
-/// F6: the model is asked for (`REQUEST_MODEL`); [`try_pending_car`] then
-/// tries to make the car every frame, for ten seconds.
+/// F6: a vehicle five metres in front of the player, asked for from the
+/// title's creation queue (`spawn`, as the scripts' command `0x4a80260`
+/// does); [`try_pending_car`] then looks for it for ten seconds.
 fn spawn_car() {
-    let model = car_model();
-    if invoke("REQUEST_MODEL", Call::new().word(model)).is_none() {
-        tracing::warn!("mods: REQUEST_MODEL not known, no car");
-        return;
-    }
-    tracing::info!(model = format_args!("{model:#x}"), "mods: car asked for");
-    *PENDING_CAR.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, Instant::now()));
+    spawn_car_model(car_model());
 }
 
-static PENDING_CAR: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
-
-/// A car five metres in front of the player, once `CREATE_VEHICLE` gives one:
-/// its identifier stays null while the model is not loaded (`HAS_MODEL_LOADED`
-/// is not known yet on GTA VI).
-fn try_pending_car() {
-    let Ok(mut pending) = PENDING_CAR.try_lock() else { return };
-    let Some((model, since)) = *pending else { return };
-    if since.elapsed().as_secs() > 10 {
-        tracing::warn!(model = format_args!("{model:#x}"), "mods: no car made in 10 s");
-        *pending = None;
+fn spawn_car_model(model: u64) {
+    if PENDING_CAR.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        tracing::warn!("mods: F6 ignored while a vehicle request is pending");
         return;
     }
     let Some(ped) = player_ped() else { return };
@@ -449,14 +756,47 @@ fn try_pending_car() {
     let heading = invoke("GET_ENTITY_HEADING", Call::new().handle(ped)).map(|r| f32::from_bits(r[0] as u32)).unwrap_or(0.0);
     let (s, c) = heading.sin_cos();
     let at = [x - 5.0 * s, y + 5.0 * c, z, 0.0];
-    let Some(car) = invoke("CREATE_VEHICLE", Call::new().vector(at).float(heading).word(model).int(0)) else {
-        tracing::warn!("mods: CREATE_VEHICLE not known, no car");
+    invoke("REQUEST_MODEL", Call::new().word(model));
+    if let Some(id) = spawn::request_vehicle(model, at, heading) {
+        *PENDING_CAR.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, at, Instant::now(), id));
+    }
+}
+
+static PENDING_CAR: Mutex<Option<(u64, [f32; 4], Instant, i32)>> = Mutex::new(None);
+
+/// The requested vehicle, once the queue has made it: the closest one of its
+/// model where it was asked for (`GET_CLOSEST_VEHICLE`; flags 0, then 0x7000
+/// for the kinds of vehicle flags 0 leaves out).
+fn try_pending_car() {
+    let Ok(mut pending) = PENDING_CAR.try_lock() else { return };
+    let Some((model, at, since, id)) = *pending else { return };
+    // The creation callback's vehicle, given to a script (`spawn::made`): where it is now.
+    if let Some((handle, entity, owned)) = spawn::take_made(id) {
+        let now = invoke("GET_ENTITY_COORDS", Call::new().handle(handle).boolean(true)).map(|r| floats(&r));
+        tracing::info!(
+            handle = format_args!("{:#x} {:#x}", handle[0], handle[1]),
+            entity = format_args!("{entity:#x}"),
+            owned,
+            asked = ?at,
+            now = ?now,
+            ms = since.elapsed().as_millis() as u64,
+            "mods: car made"
+        );
         *pending = None;
         return;
-    };
-    if car[0] != 0 {
-        tracing::info!(car = format_args!("{:#x} {:#x}", car[0], car[1]), at = ?at, "mods: car made");
+    }
+    if since.elapsed().as_secs() > 10 {
+        tracing::warn!(model = format_args!("{model:#x}"), "mods: no car found 10 s after the request");
         *pending = None;
+        return;
+    }
+    for flags in [0, 0x7000] {
+        let Some(car) = invoke("GET_CLOSEST_VEHICLE", Call::new().vector(at).float(10.0).word(model).int(flags)) else { return };
+        if car[0] != 0 {
+            tracing::info!(car = format_args!("{:#x} {:#x}", car[0], car[1]), at = ?at, ms = since.elapsed().as_millis() as u64, "mods: car made");
+            *pending = None;
+            return;
+        }
     }
 }
 
