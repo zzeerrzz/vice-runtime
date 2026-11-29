@@ -45,7 +45,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+    MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
     VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F5, VK_F6};
@@ -346,10 +346,11 @@ fn scan() {
         }
         let (start, size) = (info.BaseAddress as usize, info.RegionSize);
         let in_image = (base..base + 0xb100000).contains(&start);
+        // The title's own memory is views of sections (xmem's MapViewOfFile3: MEM_MAPPED), up to
+        // several GB each; the first scans read only MEM_PRIVATE regions under 512 MB and missed it.
         if info.State == MEM_COMMIT
             && info.Protect == PAGE_READWRITE
-            && (info.Type == MEM_PRIVATE || in_image)
-            && size <= 512 << 20
+            && (info.Type == MEM_PRIVATE || info.Type == MEM_MAPPED || in_image)
         {
             bytes += size;
             // SAFETY: committed read-write memory, read as qwords.
