@@ -11,6 +11,9 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
     crate::image_watch::start(base);
+    // The mod menu's hook, with `VICTORY_MODS=1` (victory-gpu's `mods`).
+    #[cfg(windows)]
+    victory_gpu::mods::attach(base);
 }
 
 pub fn main_image() -> Option<usize> {

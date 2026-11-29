@@ -49,10 +49,23 @@ mod gpudetile;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
+pub mod mods;
+#[cfg(windows)]
+pub mod kaxus;
+#[cfg(windows)]
 mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The Kaxus mod menu (`kaxus`) is shown: like F1, the title gets no keyboard, no mouse
+/// buttons and no pad buttons.
+pub static MOD_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A menu of ours (F1 or the Kaxus menu) has the keyboard and the mouse.
+pub fn menu_takes_input() -> bool {
+    SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+        || MOD_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
