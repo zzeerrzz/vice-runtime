@@ -26,7 +26,11 @@
 //! read-write memory once, and writes to `victory-natives-scan.txt` every
 //! place that looks like a command table: at least four pointers in a row
 //! into the title's code next to at least four 64-bit values that look like
-//! hashes. That file is what finds the table on this build.
+//! hashes. That file is what finds the table on this build. It found only
+//! vtables on v1.0.2.1 (29/11): the commands are not kept beside hashes there.
+//! So the same pass also writes `<file>.runs.txt`, every run of at least
+//! [`LONG_RUN`] pointers into the code: a loaded script's resolved command
+//! list (one pointer per command it calls) is such a run.
 //!
 //! Keys, while our window has the focus and the F1 menu is closed:
 //! F5 god mode on/off, F6 a car in front of the player.
@@ -313,6 +317,9 @@ fn try_pending_car() {
     *pending = None;
 }
 
+/// The shortest run of code pointers the v2 search writes (`.runs.txt`).
+const LONG_RUN: usize = 48;
+
 /// The read-only search for the command table (see the module's comment).
 fn scan() {
     let base = BASE.load(Ordering::Acquire);
@@ -321,6 +328,14 @@ fn scan() {
     let path = std::env::var_os("VICTORY_MODS_SCAN").map(PathBuf::from).unwrap_or_else(|| "victory-natives-scan.txt".into());
     let Ok(mut out) = std::fs::File::create(&path) else { return };
     let _ = writeln!(out, "# base {base:#x}; lines: address, rva of the region, then 24 qwords from 64 bytes before");
+    // v2 output beside v1's: `<scan file>.runs.txt`, one line a run, RVAs in hex.
+    let mut runs_path = path.clone().into_os_string();
+    runs_path.push(".runs.txt");
+    let mut runs = std::fs::File::create(&runs_path).ok();
+    if let Some(runs) = runs.as_mut() {
+        let _ = writeln!(runs, "# base {base:#x}; runs of at least {LONG_RUN} pointers into the code: address, where, length, distinct targets, target RVAs");
+    }
+    let mut long_runs = 0usize;
     let started = Instant::now();
     let (mut at, mut found, mut bytes) = (0usize, 0usize, 0usize);
     loop {
@@ -341,14 +356,32 @@ fn scan() {
             let q = unsafe { std::slice::from_raw_parts(start as *const u64, size / 8) };
             let mut i = 0;
             while i + 8 < q.len() {
-                let run = q[i..].iter().take(16).take_while(|v| code.contains(v)).count();
+                let run = q[i..].iter().take_while(|v| code.contains(v)).count();
                 if run >= 4 {
                     let near = q[i.saturating_sub(16)..(i + run + 16).min(q.len())].iter().filter(|v| hashlike(**v)).count();
-                    if near >= 4 {
+                    if run <= 16 && near >= 4 {
                         let from = i.saturating_sub(8);
                         let words: Vec<String> = q[from..(from + 24).min(q.len())].iter().map(|v| format!("{v:016x}")).collect();
                         let _ = writeln!(out, "{:#x} {} {}", start + i * 8, if in_image { "image" } else { "heap" }, words.join(" "));
                         found += 1;
+                    }
+                    // v2: a script's resolved command list (`scrProgram` natives) is a long run of
+                    // pointers into the code and nothing else, one per command the script calls.
+                    if run >= LONG_RUN {
+                        if let Some(runs) = runs.as_mut() {
+                            let distinct: std::collections::BTreeSet<u64> = q[i..i + run].iter().copied().collect();
+                            let rvas: Vec<String> = q[i..i + run].iter().map(|v| format!("{:x}", *v as usize - base)).collect();
+                            let _ = writeln!(
+                                runs,
+                                "{:#x} {} len={} distinct={} {}",
+                                start + i * 8,
+                                if in_image { "image" } else { "heap" },
+                                run,
+                                distinct.len(),
+                                rvas.join(" ")
+                            );
+                            long_runs += 1;
+                        }
                     }
                     i += run;
                 } else {
@@ -361,7 +394,7 @@ fn scan() {
             break;
         }
     }
-    tracing::info!(file = %path.display(), found, mb = bytes >> 20, ms = started.elapsed().as_millis() as u64, "mods: command table search written");
+    tracing::info!(file = %path.display(), found, long_runs, mb = bytes >> 20, ms = started.elapsed().as_millis() as u64, "mods: command table search written");
 }
 
 #[cfg(test)]
