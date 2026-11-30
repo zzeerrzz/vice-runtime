@@ -1,0 +1,62 @@
+name: Windows release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test du lanceur
+        shell: powershell
+        run: .\launchers\test-vice-play.ps1
+      - name: Construire victory.exe
+        run: cargo build --release --locked -p victory
+      - name: Preparer le ZIP pour un ami
+        id: package
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:GITHUB_SHA.Substring(0, 8) }
+          $stage = Join-Path $env:RUNNER_TEMP 'vice-runtime-windows-x64'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target\release\victory.exe' $stage
+          Copy-Item 'launchers\JOUER.bat' $stage
+          Copy-Item 'launchers\vice-play.ps1' $stage
+          Copy-Item 'launchers\LISEZ-MOI.txt' $stage
+          Copy-Item 'launchers\victory-settings.example.txt' $stage
+          Copy-Item 'victory-natives.txt' $stage
+          Copy-Item 'LICENSE' $stage
+          $zip = Join-Path $env:RUNNER_TEMP "vice-runtime-$version-windows-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+          $hashFile = "$zip.sha256"
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          "$hash  $([IO.Path]::GetFileName($zip))" | Set-Content -Encoding ascii -LiteralPath $hashFile
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "hash=$hashFile" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v5
+        with:
+          name: vice-runtime-windows-x64
+          path: |
+            ${{ steps.package.outputs.zip }}
+            ${{ steps.package.outputs.hash }}
+      - name: Publier la Release GitHub
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ steps.package.outputs.zip }}
+            ${{ steps.package.outputs.hash }}

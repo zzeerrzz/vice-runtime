@@ -1,0 +1,18 @@
+VICE-RUNTIME POUR WINDOWS X64
+============================
+
+1. Extrais tout le ZIP dans un dossier normal (ne lance rien depuis le ZIP).
+2. Double-clique sur JOUER.bat.
+3. Au premier lancement, choisis game_scarlett_master.exe dans ton propre dump.
+   Le chemin est memorise pour les lancements suivants.
+
+Le premier demarrage peut telecharger, avec ton accord, les composants graphiques
+du fournisseur de ta carte. Les caches, reglages, sauvegardes et journaux restent
+dans %LOCALAPPDATA%\victory. Le paquet ne contient aucun fichier du jeu.
+
+Options utiles depuis PowerShell ou cmd :
+  JOUER.bat -Preload       precharge les pipelines (30 a 40 min la premiere fois)
+  JOUER.bat -Game "D:\dump\game_scarlett_master.exe"
+
+En cas d'erreur, conserve la fenetre ouverte et envoie le journal le plus recent de :
+  %LOCALAPPDATA%\victory\logs

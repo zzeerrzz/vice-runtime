@@ -25,10 +25,16 @@ Build personnelle de **zzeerrzz** : un fork de
 
 ### Jouer
 
-```powershell
-setx VICE_GAME "D:\chemin\vers\game_scarlett_master.exe"
-launchers\JOUER.bat
-```
+Pour un ami qui ne compile pas le projet :
+
+1. ouvrir la page [Releases de vice-runtime](https://github.com/zzeerrzz/vice-runtime/releases/latest) ;
+2. telecharger puis extraire entierement `vice-runtime-...-windows-x64.zip` ;
+3. double-cliquer sur `JOUER.bat` ;
+4. au premier lancement, choisir `game_scarlett_master.exe` dans son propre dump. Le chemin est memorise.
+
+Dans un clone source, `launchers\JOUER.bat` fait la meme chose. S'il ne trouve pas de binaire precompile,
+il construit `victory.exe` avec Rust et les Build Tools. `JOUER.bat -Preload` prepare les pipelines ; ce premier
+passage peut prendre 30 a 40 minutes et n'est donc pas force au premier lancement.
 
 Pour l'éviction des textures : `launchers\vice-play.ps1 -Preload -Plus 'VICTORY_SLOT_EVICT=1,VICTORY_SAMPLED_MARKS=1,VICTORY_SAMPLED_EVICT=1'`.
 Pour construire : la section « How to run it » ci-dessous (`cargo build --release -p victory`).
@@ -84,12 +90,11 @@ Pour construire : la section « How to run it » ci-dessous (`cargo build --rele
 
 **The easy way: one file, nothing to build**
 
-1. Download `victory.exe` from the
-   [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
-2. Put it into the folder of **your own dump** of the title's Xbox Series
-   build v1.0.2.1, next to `game_scarlett_master.exe`.
-3. Double-click it. Windows may say the publisher is unknown (the file is not
-   signed): "More info", then "Run anyway".
+1. Download the Windows ZIP from the
+   [latest vice-runtime release](https://github.com/zzeerrzz/vice-runtime/releases/latest).
+2. Extract the whole ZIP into a normal folder, then double-click `JOUER.bat`.
+3. On the first start, select `game_scarlett_master.exe` from **your own dump**
+   of the title's Xbox Series build v1.0.2.1. The launcher remembers that path.
 
 - The first start asks once whether to download NVIDIA's DLSS and frame
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
