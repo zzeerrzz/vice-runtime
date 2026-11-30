@@ -1758,9 +1758,11 @@ pub(crate) fn evictable_slots(
 /// Puts the slots of title texture `resource` back to waiting for its host
 /// copy ([`evictable_slots`]): null now, made again when the texture is
 /// ([`make_waiting`]) or after the draw that reads them through a table.
-/// Returns how many were made. Called before the host copy is let go.
+/// Returns how many were made, or `None` once a slot's lock was held by
+/// another thread: the host copy must then stay, and the slots already put
+/// back are made again by the caller. Called before the host copy is let go.
 #[cfg(windows)]
-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 {
+pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> Option<u64> {
     let mut n = 0;
     for &(at, index, indexed) in slots {
         // (The heap stays while the lock is held: `mirror`.)
@@ -1773,7 +1775,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
             continue;
         };
-        if host.texture_slot_evicted(index) {
+        if host.texture_slot_evicted(index)? {
             drop(heaps);
             if indexed {
                 crate::sampled::evicted(at, index);
@@ -1786,7 +1788,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
             n += 1;
         }
     }
-    n
+    Some(n)
 }
 
 /// Slot `index` of heap `at`, picked by index and put back to null by slot

@@ -67,11 +67,18 @@ pub(crate) mod command {
     pub const GIVE_MONEY: u32 = 41; // b = amount (dollars)
     pub const VEHICLE_FLIP: u32 = 24; // the current vehicle back on its wheels
     pub const PLAYER_CLEAN: u32 = 50; // blood, dirt and wetness off the character, once
+    pub const TELEPORT_WAYPOINT: u32 = 60; // World > Teleport to Waypoint
+    pub const PROGRESS_BASELINE: u32 = 70; // Recovery > Progress > Take Baseline
+    pub const PROGRESS_COMPARE: u32 = 71; // Recovery > Progress > Compare to Baseline
 }
 
 /// Values the menu holds (`kaxus_menu_gameplay_value`), by index.
 pub(crate) mod value {
     pub const ENGINE_MULTIPLIER: i32 = 0; // Vehicle > Handling > Engine Multiplier, 1 to 2
+    pub const CLOCK_HOUR: i32 = 1; // World > Time > Hour, 0 to 23
+    pub const CLOCK_MINUTE: i32 = 2; // World > Time > Minute, 0 to 59
+    pub const FORCE_OUTFIT: i32 = 4; // World > All Peds Force Outfit, 1 = on
+    pub const CLOCK_SPEED: i32 = 3; // World > Time > Seconds per game minute, 0.5 to 60 (the game's 5)
 }
 
 /// Lists sent to the menu (`kaxus_menu_set_list`).

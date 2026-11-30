@@ -3221,7 +3221,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let (indexed_ms, light, per_s) = indexed_settings();
     let indexed_ms = indexed_ms.max(idle_ms);
-    let indexed_cutoff = crate::sampled::evict_on().then(|| {
+    let indexed_cutoff = (crate::sampled::evict_on() && crate::sampled::marks_trusted()).then(|| {
         let mut ring = STEADY.lock().unwrap_or_else(|e| e.into_inner());
         if ring.back().is_none_or(|&(ms, ..)| now_ms >= ms + 1000) {
             ring.push_back((now_ms, frame, crate::list::draws_ever()));
@@ -3341,7 +3341,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
         // SAFETY: as above (the table is held).
         let r = unsafe { &*(at as *const Resource) };
-        let reset = crate::descriptor::evict_slots(at, &slots[&at]);
+        let Some(reset) = crate::descriptor::evict_slots(at, &slots[&at]) else {
+            // A slot's lock was held (`texture_slot_evicted`): kept for a
+            // later pass, the slots already put back made again.
+            SLOT_EVICT[6].fetch_add(1, Relaxed);
+            crate::descriptor::texture_made(at);
+            continue;
+        };
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());

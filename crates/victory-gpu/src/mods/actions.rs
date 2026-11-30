@@ -79,6 +79,7 @@ const WEAPON_GROUPS: [(u32, &str); 13] = [
 const INVENTORY_GET: usize = 0x50a_b0d0;
 const INVENTORY_QUERY: usize = 0x190;
 /// `void Inventory_AddWeapon(inv+QUERY, u32* outTxn, WeaponGiveReq*, Callback*)`: queued; txn 0 = refused.
+const INV_CAN_ADD_WEAPON: usize = 0x2ec_72c0;
 const INV_ADD_WEAPON: usize = 0x2ee_4c60;
 const GIVE_REQ_SIZE: usize = 0x88;
 const GIVE_WEAPON_HASH: usize = 0x64;
@@ -267,7 +268,11 @@ pub(super) fn request_fix(vehicle: usize) {
 
 static AUTO_REPAIR_FRAMES: Mutex<u32> = Mutex::new(0);
 
-/// Auto repair: twice a second, the current vehicle is fully repaired if it lost health.
+/// Auto repair: the current vehicle fully repaired (the game's repair, tyres) as soon as it lost
+/// health, and every [`AUTO_REPAIR_EVERY`] frames in any case: with Vehicle God Mode its health
+/// stays at the maximum while the body still dents (2026-11-30: auto repair never ran).
+const AUTO_REPAIR_EVERY: u32 = 45;
+
 pub(super) fn auto_repair() {
     let mut frames = AUTO_REPAIR_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
     *frames += 1;
@@ -277,12 +282,17 @@ pub(super) fn auto_repair() {
     let Some(car) = current_vehicle() else { return };
     let health = invoke("GET_ENTITY_HEALTH", Call::new().handle(car)).map(|r| r[0] as i32);
     let max = invoke("GET_ENTITY_MAX_HEALTH", Call::new().handle(car)).map(|r| r[0] as i32);
-    if let (Some(health), Some(max)) = (health, max)
-        && health < max
-    {
-        let vehicle = entity_of(car);
-        request_fix(vehicle);
-        tracing::info!(health, max, vehicle = format_args!("{vehicle:#x}"), "mods: auto repair");
+    let hurt = matches!((health, max), (Some(h), Some(m)) if h < m);
+    if !hurt && *frames % AUTO_REPAIR_EVERY != 0 {
+        return;
+    }
+    let vehicle = entity_of(car);
+    request_fix(vehicle);
+    fix_tyres(car);
+    if hurt {
+        tracing::info!(?health, ?max, vehicle = format_args!("{vehicle:#x}"), "mods: auto repair (health lost)");
+    } else if *frames % (AUTO_REPAIR_EVERY * 40) == 0 {
+        tracing::info!(vehicle = format_args!("{vehicle:#x}"), "mods: auto repair (periodic, still running)");
     }
 }
 
@@ -474,6 +484,10 @@ pub(super) fn preview_tick() {
         state.request = None;
         state.handle = Some(handle);
         tracing::info!(handle = format_args!("{:#x} {:#x}", handle[0], handle[1]), "mods: preview vehicle shown");
+        // SET_ENTITY_COLLISION (0x3c13540, found 2026-11-30: its body calls the entity's
+        // collision off/on virtuals, +0x148/+0x140): no collision, as YimMenu's preview.
+        let done = invoke("SET_ENTITY_COLLISION", Call::new().handle(handle).boolean(false).boolean(false)).is_some();
+        tracing::info!(done, "mods: preview vehicle collision off");
     }
     if let Some(handle) = state.handle {
         // viper: SET_ENTITY_ALPHA (Handle, i32 0..=255, bool skin); set every frame, as a
@@ -510,6 +524,32 @@ fn appearance_of(vehicle: usize) -> usize {
 }
 
 /// Sends the menu the items the current vehicle allows, with whether each is installed.
+/// Names of the vehicle editor's slots: the game keeps none (2026-11-30: no text label among a
+/// part definition's fields, no RTTI; the definition holds the part hash +0x20, the slot +0x28,
+/// and at +0x10 a small record {vtable, part hash, a second hash}). GTA VI's slot numbers are not
+/// GTA V's, so nothing is guessed: `VICTORY_MODS_SLOT_NAMES` (default
+/// `victory-vehicle-slots.txt`), lines `84=Spoiler`, names the slots found in game.
+fn slot_names() -> &'static std::collections::HashMap<u32, String> {
+    static NAMES: std::sync::OnceLock<std::collections::HashMap<u32, String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_MODS_SLOT_NAMES").unwrap_or_else(|| "victory-vehicle-slots.txt".into());
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let names: std::collections::HashMap<u32, String> = text
+            .lines()
+            .filter_map(|l| l.split('#').next())
+            .filter_map(|l| l.split_once('='))
+            .filter_map(|(k, v)| Some((k.trim().parse().ok()?, v.trim().to_string())))
+            .filter(|(_, v): &(u32, String)| !v.is_empty())
+            .collect();
+        tracing::info!(path = ?path, slots = names.len(), "mods: vehicle editor slot names read");
+        names
+    })
+}
+
+fn slot_name(slot: u32) -> String {
+    slot_names().get(&slot).cloned().unwrap_or_else(|| format!("Slot {slot}"))
+}
+
 pub(super) fn vehicle_refresh() {
     let Some(car) = current_vehicle() else {
         crate::kaxus::set_list(list::VEHICLE_ITEMS, &[]);
@@ -540,9 +580,13 @@ pub(super) fn vehicle_refresh() {
         }
         let Some(hash) = u32_at(def + APPEARANCE_ITEM_DEF_HASH) else { continue };
         let slot = u32_at(def + APPEARANCE_ITEM_DEF_SLOT).unwrap_or(0);
-        let name = item_name(hash).unwrap_or_else(|| format!("Item {hash:08X}"));
-        entries.push(ListEntry { id: u64::from(hash), a: slot, b: 0, name, group: format!("Slot {slot}") });
+        // Parts are numbered within their slot ("Slot 84 #3"): the game has no name for them.
+        let group = slot_name(slot);
+        let k = entries.iter().filter(|e: &&ListEntry| e.a == slot).count() + 1;
+        let name = item_name(hash).unwrap_or_else(|| format!("{group} #{k}"));
+        entries.push(ListEntry { id: u64::from(hash), a: slot, b: 0, name, group });
     }
+    entries.sort_by_key(|e| e.a);
     let matched = entries.iter().any(|e| installed.contains(&(e.id as u32)));
     for e in &mut entries {
         e.b = if !matched { 2 } else { u32::from(installed.contains(&(e.id as u32))) };
@@ -786,6 +830,44 @@ pub(super) fn money_tick() {
     }
 }
 
+/// Give All Weapons in progress: the weapons left to give, and how many were given.
+static GIVE_ALL: Mutex<Option<(Vec<u32>, usize, usize)>> = Mutex::new(None);
+/// One weapon every this many frames (giving them all in one frame reloaded a save).
+const GIVE_ALL_EVERY: u32 = 6;
+
+/// Give All Weapons: the weapons of the weapon wheel's groups only (not the "Other" items: balls,
+/// camera, "none"...), given one at a time by [`give_all_tick`].
+fn give_all_start() {
+    let list: Vec<u32> = weapon_items()
+        .into_iter()
+        .filter(|(_, _, order, group)| *order < WEAPON_GROUPS.len() && !group.is_empty())
+        .map(|(hash, ..)| hash)
+        .collect();
+    tracing::info!(weapons = list.len(), "mods: give all weapons started (one at a time)");
+    let total = list.len();
+    *GIVE_ALL.lock().unwrap_or_else(|e| e.into_inner()) = Some((list.into_iter().rev().collect(), 0, total));
+}
+
+pub(super) fn give_all_tick() {
+    static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if FRAMES.fetch_add(1, Ordering::Relaxed) % GIVE_ALL_EVERY != 0 {
+        return;
+    }
+    let mut state = GIVE_ALL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((left, given, total)) = state.as_mut() else { return };
+    match left.pop() {
+        Some(hash) => {
+            if give_weapon(hash) {
+                *given += 1;
+            }
+        }
+        None => {
+            tracing::info!(given = *given, of = *total, "mods: all weapons given");
+            *state = None;
+        }
+    }
+}
+
 /// Gives the player a weapon, the way pickups add one (queued by the inventory).
 fn give_weapon(hash: u32) -> bool {
     let ped = super::local_ped();
@@ -801,6 +883,21 @@ fn give_weapon(hash: u32) -> bool {
         }
         #[repr(C, align(16))]
         struct Block<const N: usize>([u8; N]);
+        // viper: `bool Inventory_CanAddWeapon(inv + QUERY, WeaponInfo*, bool 0)`: whether the ped
+        // can take the weapon now (an item exists for it, it fits a slot, it isn't owned). Giving
+        // 131 weapons at once without asking sent the player back to another save
+        // (2026-11-30 00:54, Lucia): only weapons the game accepts are given.
+        let find: extern "system" fn(u32) -> usize = std::mem::transmute(base() + WEAPON_INFO_FIND);
+        let info = find(hash);
+        if info == 0 {
+            tracing::info!(weapon = format_args!("{hash:#010x}"), "mods: weapon not given (its info is not loaded)");
+            return false;
+        }
+        let can_add: extern "system" fn(usize, usize, u8) -> u8 = std::mem::transmute(base() + INV_CAN_ADD_WEAPON);
+        if can_add(inventory + INVENTORY_QUERY, info, 0) == 0 {
+            tracing::info!(weapon = format_args!("{hash:#010x}"), "mods: weapon not given (the character cannot take it now)");
+            return false;
+        }
         let mut request = Block([0u8; GIVE_REQ_SIZE]);
         let mut callback = Block([0u8; CALLBACK_SIZE]);
         let r = request.0.as_mut_ptr();
@@ -870,6 +967,433 @@ pub(super) fn engine_boost(on: bool, multiplier: f32) {
         tracing::info!(percent, vehicle = format_args!("{entity:#x}"), "mods: engine boost (top speed and pull)");
     }
     *last = (entity, percent);
+}
+
+/// The game's length of a game minute, in ms (`0x1430136e0` sets 5,000 at a new game).
+const GAME_MINUTE_MS: i32 = 5000;
+/// A game minute while the clock is frozen: about a day of play.
+const FROZEN_MINUTE_MS: i32 = 100_000_000;
+
+/// World > Time: the hour and minute the menu last showed (set when the player changes them, not
+/// at the start), and the game-minute length last applied.
+static CLOCK: Mutex<(Option<(i32, i32)>, i32)> = Mutex::new((None, GAME_MINUTE_MS));
+
+/// World > Time: `SET_CLOCK_TIME` when the menu's hour or minute changes; the clock frozen
+/// (`SET_MILLISECONDS_PER_GAME_MINUTE` a day long) while `frozen`, else running at the menu's
+/// seconds per game minute.
+pub(super) fn world_time(frozen: bool) {
+    use crate::kaxus::{gameplay_value, value};
+    let Some(hour) = gameplay_value(value::CLOCK_HOUR) else { return };
+    let minute = gameplay_value(value::CLOCK_MINUTE).unwrap_or(0.0);
+    let shown = ((hour.round() as i32).clamp(0, 23), (minute.round() as i32).clamp(0, 59));
+    let speed = gameplay_value(value::CLOCK_SPEED).map_or(GAME_MINUTE_MS, |s| (s.clamp(0.5, 60.0) * 1000.0).round() as i32);
+    let minute_ms = if frozen { FROZEN_MINUTE_MS } else { speed };
+    let mut last = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0.is_some_and(|was| was != shown) {
+        invoke("SET_CLOCK_TIME", Call::new().int(shown.0).int(shown.1).int(0).boolean(false));
+        tracing::info!(hour = shown.0, minute = shown.1, "mods: clock set");
+    }
+    last.0 = Some(shown);
+    if last.1 != minute_ms {
+        invoke("SET_MILLISECONDS_PER_GAME_MINUTE", Call::new().int(minute_ms));
+        tracing::info!(frozen, minute_ms, "mods: game minute length");
+        last.1 = minute_ms;
+    }
+}
+
+/// The map waypoint, as viper reads it (`viper-layout-game.rs`, "World: waypoint"): the waypoint
+/// manager's pointer at [`WAYPOINT_MGR`] (read by `mov rax, [rip+X]; ret` at 0x140d8a760);
+/// slot 0 is the player's waypoint: its blip (+0x08, 0 = none), world x (+0x14) and y (+0x18).
+/// Checked on the running game 2026-11-30: a waypoint set far away read (-1486.6, -4755.7) with
+/// its blip, the player at (-2281, -5523). (Searching the blip pool for a "waypoint kind" picked
+/// blips that keep appearing next to the player: 0x239551e3 was not the waypoint.)
+const WAYPOINT_MGR: usize = 0x74f_c268;
+const WAYPOINT_BLIP: u64 = 0x08;
+const WAYPOINT_X: u64 = 0x14;
+const WAYPOINT_Y: u64 = 0x18;
+/// viper: `float HeightMap_GetHeight(float x, float y)` (terrain, 0 until the map is up) and
+/// `bool GetGroundZAndNormal(const float4* pos, float* z, float4* normal)` (a downward probe
+/// against loaded collision).
+const HEIGHTMAP_HEIGHT: usize = 0x4e7_8810;
+const GROUND_Z: usize = 0x19a_fe80;
+/// Height when the terrain height is not known: the ground of Leonida is near sea level.
+const WAYPOINT_FALLBACK_Z: f32 = 10.0;
+
+/// The waypoint set on the map: (its blip, x, y).
+fn waypoint() -> Option<(u64, f32, f32)> {
+    let mgr = u64_at((base() + WAYPOINT_MGR) as u64).filter(|&m| m != 0)?;
+    let blip = u64_at(mgr + WAYPOINT_BLIP).filter(|&b| b != 0)?;
+    let x = f32::from_bits(u32_at(mgr + WAYPOINT_X)?);
+    let y = f32::from_bits(u32_at(mgr + WAYPOINT_Y)?);
+    (x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0)).then_some((blip, x, y))
+}
+
+/// The waypoint last gone to (blip, x and y to the metre): each waypoint is gone to once.
+static WAYPOINT_DONE: Mutex<Option<(u64, i32, i32)>> = Mutex::new(None);
+/// After a teleport: where to settle on the ground once the collision there has loaded
+/// (x, y, checks left).
+static WAYPOINT_SETTLE: Mutex<Option<(f32, f32, u32)>> = Mutex::new(None);
+
+fn waypoint_key(w: (u64, f32, f32)) -> (u64, i32, i32) {
+    (w.0, w.1.round() as i32, w.2.round() as i32)
+}
+
+/// Every 30 frames: settles a teleport on the ground, and with World > Auto Teleport to Waypoint
+/// goes to a new waypoint once.
+pub(super) fn waypoint_tick(auto: bool) {
+    waypoint_settle();
+    if !auto {
+        return;
+    }
+    let Some(w) = waypoint() else { return };
+    let mut done = WAYPOINT_DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if *done != Some(waypoint_key(w)) {
+        *done = Some(waypoint_key(w));
+        drop(done);
+        teleport_to(w.1, w.2);
+    }
+}
+
+/// World > Teleport to Waypoint.
+pub(super) fn teleport_waypoint() {
+    match waypoint() {
+        Some(w) => {
+            *WAYPOINT_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(waypoint_key(w));
+            teleport_to(w.1, w.2);
+        }
+        None => tracing::warn!("mods: teleport to waypoint: no waypoint set"),
+    }
+}
+
+/// The terrain height at (x, y), if the height map has it.
+fn terrain_height(x: f32, y: f32) -> Option<f32> {
+    // SAFETY: the game's height map lookup (viper), plain floats in and out.
+    let z = unsafe {
+        let f: extern "system" fn(f32, f32) -> f32 = std::mem::transmute(base() + HEIGHTMAP_HEIGHT);
+        f(x, y)
+    };
+    (z.is_finite() && z != 0.0).then_some(z)
+}
+
+/// The ground under (x, y) from `from_z` down, if the collision there is loaded.
+fn ground_z(x: f32, y: f32, from_z: f32) -> Option<f32> {
+    let pos = Float4([x, y, from_z, 0.0]);
+    let mut z = 0.0f32;
+    let mut normal = Float4([0.0; 4]);
+    // SAFETY: the game's downward probe (viper), with a 16-aligned position and outputs that
+    // outlive the call.
+    let hit = unsafe {
+        let f: extern "system" fn(*const Float4, *mut f32, *mut Float4) -> u8 = std::mem::transmute(base() + GROUND_Z);
+        f(&pos, &mut z, &mut normal)
+    };
+    (hit != 0 && z.is_finite()).then_some(z)
+}
+
+/// Moves the player (or the vehicle they drive) to (x, y), on the terrain height for now; the
+/// ground there is checked again once its collision has loaded ([`waypoint_settle`]).
+fn teleport_to(x: f32, y: f32) {
+    let Some(target) = current_vehicle().or_else(player_ped) else { return };
+    let z = terrain_height(x, y).map_or(WAYPOINT_FALLBACK_Z, |h| h + 1.5);
+    set_position(entity_of(target), [x, y, z, 0.0]);
+    *WAYPOINT_SETTLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y, 10));
+    tracing::info!(x, y, z, "mods: teleported to the waypoint");
+}
+
+fn waypoint_settle() {
+    let mut settle = WAYPOINT_SETTLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((x, y, left)) = *settle else { return };
+    let top = terrain_height(x, y).unwrap_or(WAYPOINT_FALLBACK_Z) + 50.0;
+    if let Some(z) = ground_z(x, y, top) {
+        if let Some(target) = current_vehicle().or_else(player_ped) {
+            set_position(entity_of(target), [x, y, z + 1.0, 0.0]);
+            tracing::info!(x, y, z, "mods: teleport settled on the ground");
+        }
+        *settle = None;
+    } else {
+        *settle = (left > 1).then_some((x, y, left - 1));
+    }
+}
+
+/// The entity grid the spatial searches ask (`GET_CLOSEST_VEHICLE`'s `0x144aad680`), and its
+/// query: `(grid, &position, radius, out, max, &types wanted, &types left out, bool) -> count`.
+/// An entry's entity is `*(entry - 0x6f4) & !0xf`.
+/// That grid is the vehicles' (an entry's vehicle at entry - 0x6f4): it gave no entry next to
+/// four characters (2026-11-29 22:55). The characters' search `0x144a44010` asks another grid
+/// with the same query, types 0x40, an entry's entity at `*(entry - 0x20) & !0xf`.
+const ENTITY_GRID: usize = 0xab7_2e08;
+const GRID_QUERY: usize = 0x53e_2820;
+const GRID_ENTRY_ENTITY: u64 = 0x20;
+const GRID_MAX: usize = 0x400;
+/// The types `0x144a44010` asks for (vehicles: 0x80); every type when that finds no character.
+const GRID_TYPES_PEDS: u32 = 0x40;
+/// `CPed`'s class, which `IsA` (vtable +8) checks (`0x14526e340`).
+const PED_CLASS: u32 = 0x9482_1659;
+/// `void MakeHandle(CEntity*, u32 out[4], int mode)`, mode 2 as `GET_CLOSEST_VEHICLE` gives it.
+const ENTITY_HANDLE: usize = 0x2a_6520;
+/// World > All Peds Force Outfit: radius, and characters undressed per look (spread over looks).
+const FORCE_OUTFIT_RADIUS: f32 = 100.0;
+const FORCE_OUTFIT_PER_LOOK: usize = 12;
+
+/// The characters within `radius` of `at` (entities), the player's own included, and how many
+/// entries the grid gave (-1: no grid).
+fn peds_near(at: [f32; 3], radius: f32, types: u32) -> (Vec<usize>, i32) {
+    let b = base();
+    let Some(grid) = u64_at((b + ENTITY_GRID) as u64).filter(|&g| g != 0) else { return (Vec::new(), -1) };
+    let pos = Float4([at[0], at[1], at[2], 0.0]);
+    let mut out = vec![0u64; GRID_MAX];
+    let (wanted, left_out) = (types, 0u32);
+    // SAFETY: the game's grid query, as `0x144aad680` calls it, on buffers that live through it.
+    let n = unsafe {
+        let query: extern "system" fn(u64, *const Float4, f32, *mut u64, u32, *const u32, *const u32, u8) -> i32 =
+            std::mem::transmute(b + GRID_QUERY);
+        query(grid, &pos, radius, out.as_mut_ptr(), GRID_MAX as u32, &wanted, &left_out, 0)
+    };
+    let mut peds = Vec::new();
+    for &entry in out.iter().take(n.clamp(0, GRID_MAX as i32) as usize) {
+        let Some(id) = entry.checked_sub(GRID_ENTRY_ENTITY).and_then(u64_at) else { continue };
+        let entity = (id & !0xf) as usize;
+        let Some(vtable) = u64_at(entity as u64).filter(|&v| v != 0) else { continue };
+        let Some(is_a) = u64_at(vtable + 8).filter(|&f| f != 0) else { continue };
+        // SAFETY: the entity's own `IsA`, as `0x14526e340` calls it.
+        let ped = unsafe { std::mem::transmute::<u64, extern "system" fn(usize, u32) -> u8>(is_a)(entity, PED_CLASS) != 0 };
+        if ped {
+            peds.push(entity);
+        }
+    }
+    (peds, n)
+}
+
+/// A script handle of `entity` (as `GET_CLOSEST_VEHICLE` returns one).
+fn handle_of(entity: usize) -> Handle {
+    let mut out = [0u32; 4];
+    // SAFETY: the game's handle maker on a live entity, writing 16 bytes.
+    unsafe {
+        let make: extern "system" fn(usize, *mut u32, i32) = std::mem::transmute(base() + ENTITY_HANDLE);
+        make(entity, out.as_mut_ptr(), 2);
+    }
+    [u64::from(out[0]) | u64::from(out[1]) << 32, u64::from(out[2]) | u64::from(out[3]) << 32]
+}
+
+/// The characters already undressed (entities), while the option is on.
+static UNDRESSED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// World > All Peds Force Outfit: every character within 100 m but the player has each piece it
+/// wears taken off (`PED_STRIP_ITEM`, as Self > Outfit does), once each.
+pub(super) fn force_outfit_tick(on: bool) {
+    static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WAS.swap(on, Ordering::Relaxed) != on {
+        tracing::info!(on, "mods: all peds force outfit");
+    }
+    let mut done = UNDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+    if !on {
+        *done = None;
+        return;
+    }
+    let done = done.get_or_insert_with(Default::default);
+    let Some(me) = player_ped() else { return };
+    let Some(at) = invoke("GET_ENTITY_COORDS", Call::new().handle(me).boolean(true)) else { return };
+    let [x, y, z, _] = super::floats(&at);
+    let mine = entity_of(me);
+    let (mut peds, mut entries) = peds_near([x, y, z], FORCE_OUTFIT_RADIUS, GRID_TYPES_PEDS);
+    let mut types = GRID_TYPES_PEDS;
+    if peds.iter().all(|&p| p == mine) {
+        (peds, entries) = peds_near([x, y, z], FORCE_OUTFIT_RADIUS, u32::MAX);
+        types = u32::MAX;
+    }
+    let found = peds.len();
+    let (mut stripped, mut unread, mut pieces) = (0, 0, 0);
+    let fresh: Vec<usize> = peds.into_iter().filter(|&p| p != mine && !done.contains(&p)).take(FORCE_OUTFIT_PER_LOOK).collect();
+    let mut first: Option<String> = None;
+    let apply = force_outfit_applies();
+    for entity in fresh {
+        let ped = handle_of(entity);
+        first.get_or_insert_with(|| format!("{entity:#x} handle {:#x} {:#x}", ped[0], ped[1]));
+        let Some((outfit, items)) = capture_outfit(ped) else {
+            unread += 1;
+            continue;
+        };
+        log_first_outfit(&items);
+        log_first_wearing(ped, &items);
+        if force_outfit_way() == "player" {
+            invoke("OUTFIT_RELEASE", Call::new().uint(outfit));
+            pieces += dress_as_player(ped);
+        } else if apply {
+            pieces += undress_by_outfit(ped, outfit, &items);
+        } else {
+            invoke("OUTFIT_RELEASE", Call::new().uint(outfit));
+            for &(hash, _) in &items {
+                invoke("PED_STRIP_ITEM", Call::new().handle(ped).uint(hash));
+            }
+            pieces += items.len();
+        }
+        done.insert(entity);
+        stripped += 1;
+    }
+    undress_tick();
+    static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if stripped > 0 || LOOKS.fetch_add(1, Ordering::Relaxed) % 5 == 0 {
+        tracing::info!(
+            entries,
+            types = format_args!("{types:#x}"),
+            found,
+            stripped,
+            pieces,
+            unread,
+            so_far = done.len(),
+            first = first.as_deref().unwrap_or("-"),
+            "mods: peds' outfits taken off (grid entries, characters found, undressed, pieces, outfits not read)"
+        );
+    }
+}
+
+/// `VICTORY_MODS_FORCE_OUTFIT_WAY`: `strip` takes each piece off with `PED_STRIP_ITEM` (what
+/// Self > Outfit does on the player; on ambient characters it changed nothing), else (default)
+/// their captured outfit is applied back without its pieces, through the game's outfit request
+/// (`PED_APPLY_OUTFIT_REQUEST`, as a variant change on the player is).
+/// `player`: each character is dressed in a copy of what the player wears (a test of whether an
+/// outfit applied to an ambient character changes it at all).
+fn force_outfit_applies() -> bool {
+    force_outfit_way() != "strip"
+}
+
+fn force_outfit_way() -> &'static str {
+    static WAY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    WAY.get_or_init(|| std::env::var("VICTORY_MODS_FORCE_OUTFIT_WAY").map(|w| w.trim().to_owned()).unwrap_or_default())
+}
+
+/// `VICTORY_MODS_FORCE_OUTFIT_REPLACE=1`: `PED_APPLY_OUTFIT_REQUEST`'s last argument true (the
+/// player's own variant change passes false).
+fn force_outfit_replace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MODS_FORCE_OUTFIT_REPLACE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// For the first characters (8 once per game): how many of the pieces read the game says they
+/// wear (`PED_IS_WEARING`): none would mean the pieces read are not what dresses them.
+fn log_first_wearing(ped: Handle, items: &[(u32, u32)]) {
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if items.is_empty() || LOGGED.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let worn = items
+        .iter()
+        .filter(|&&(hash, _)| invoke("PED_IS_WEARING", Call::new().handle(ped).uint(hash)).is_some_and(|r| r[0] as u8 != 0))
+        .count();
+    tracing::info!(pieces = items.len(), worn, "mods: force outfit: pieces the character wears, by PED_IS_WEARING");
+}
+
+/// A copy of what the player wears (`OUTFIT_ADD_ITEM` of each piece, as viper's apply makes one),
+/// streamed in and applied to `ped` by [`undress_tick`]; returns the pieces.
+fn dress_as_player(ped: Handle) -> usize {
+    let Some(me) = player_ped() else { return 0 };
+    let Some((mine, items)) = capture_outfit(me) else { return 0 };
+    invoke("OUTFIT_RELEASE", Call::new().uint(mine));
+    let Some(copy) = invoke("OUTFIT_CREATE", Call::new()).map(|r| r[0] as u32).filter(|o| o & 0xffff != 0xffff) else {
+        return 0;
+    };
+    let added = items
+        .iter()
+        .filter(|&&(hash, variant)| {
+            invoke("OUTFIT_ADD_ITEM", Call::new().uint(copy).word(u64::from(hash) | u64::from(variant) << 32))
+                .is_some_and(|r| r[0] as u8 != 0)
+        })
+        .count();
+    let none = [0u8; 32];
+    // SAFETY: the game's outfit streaming request, owner = the scripts, as `outfit_edit` makes it.
+    let requested = unsafe {
+        let request: extern "system" fn(u32, i32, *const u8, *const u8) -> u8 = std::mem::transmute(base() + OUTFIT_REQUEST);
+        request(copy, OUTFIT_OWNER_SCRIPT, none.as_ptr(), none.as_ptr()) != 0
+    };
+    if !requested {
+        invoke("OUTFIT_RELEASE", Call::new().uint(copy));
+        tracing::warn!(added, "mods: force outfit: the game would not stream the player's outfit");
+        return 0;
+    }
+    UNDRESSING.lock().unwrap_or_else(|e| e.into_inner()).push(Undressing { ped, outfit: copy, looks: 0 });
+    added
+}
+
+/// `VICTORY_MODS_FORCE_OUTFIT_ALL=1`: every captured piece is taken out of the outfit; else only
+/// those with a display name (clothing has one; the body's pieces are taken to have none).
+fn force_outfit_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("VICTORY_MODS_FORCE_OUTFIT_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The pieces of the first character's outfit, with their names, once per game.
+fn log_first_outfit(items: &[(u32, u32)]) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if items.is_empty() || LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let list: Vec<String> = items
+        .iter()
+        .map(|&(hash, variant)| format!("{hash:08x}/{variant}={}", item_name(hash).unwrap_or_else(|| "?".to_owned())))
+        .collect();
+    tracing::info!(pieces = items.len(), items = %list.join(", "), "mods: force outfit: a character's outfit");
+}
+
+/// A character's outfit without its pieces, streaming in before it is applied.
+struct Undressing {
+    ped: Handle,
+    outfit: u32,
+    looks: u32,
+}
+
+static UNDRESSING: Mutex<Vec<Undressing>> = Mutex::new(Vec::new());
+
+/// Takes the pieces out of `outfit` (the character's captured outfit, released here or once
+/// applied) and asks the game to stream it in; returns the pieces taken out.
+fn undress_by_outfit(ped: Handle, outfit: u32, items: &[(u32, u32)]) -> usize {
+    let all = force_outfit_all();
+    let mut removed = 0;
+    for &(hash, _) in items {
+        if !all && item_name(hash).is_none() {
+            continue;
+        }
+        if invoke("OUTFIT_REMOVE_ITEM", Call::new().uint(outfit).uint(hash)).is_some_and(|r| r[0] as u8 != 0) {
+            removed += 1;
+        }
+    }
+    let none = [0u8; 32];
+    // SAFETY: the game's outfit streaming request, owner = the scripts, as `outfit_edit` makes it.
+    let requested = unsafe {
+        let request: extern "system" fn(u32, i32, *const u8, *const u8) -> u8 = std::mem::transmute(base() + OUTFIT_REQUEST);
+        request(outfit, OUTFIT_OWNER_SCRIPT, none.as_ptr(), none.as_ptr()) != 0
+    };
+    if !requested {
+        invoke("OUTFIT_RELEASE", Call::new().uint(outfit));
+        tracing::warn!(removed, "mods: force outfit: the game would not stream the outfit");
+        return removed;
+    }
+    UNDRESSING.lock().unwrap_or_else(|e| e.into_inner()).push(Undressing { ped, outfit, looks: 0 });
+    removed
+}
+
+/// Applies the outfits streamed in (every look, 20 looks at most, some 10 s).
+fn undress_tick() {
+    let mut pending = UNDRESSING.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut applied, mut refused, mut late) = (0, 0, 0);
+    pending.retain_mut(|u| {
+        u.looks += 1;
+        let id = invoke("OUTFIT_REQUEST_ID", Call::new().uint(u.outfit)).map(|r| [r[0], r[1] & 0xffff_ffff]);
+        let loaded = id.is_some_and(|id| invoke("OUTFIT_REQUEST_IS_LOADED", Call::new().word(id[0]).word(id[1])).is_some_and(|r| r[0] as u8 != 0));
+        if loaded {
+            let id = id.unwrap_or_default();
+            let ok = invoke("PED_APPLY_OUTFIT_REQUEST", Call::new().handle(u.ped).word(id[0]).word(id[1]).boolean(force_outfit_replace()))
+                .is_some_and(|r| r[0] as u8 != 0);
+            if ok { applied += 1 } else { refused += 1 }
+        } else if u.looks < 20 {
+            return true;
+        } else {
+            late += 1;
+        }
+        invoke("OUTFIT_RELEASE", Call::new().uint(u.outfit));
+        false
+    });
+    if applied + refused + late > 0 {
+        tracing::info!(applied, refused, late, waiting = pending.len(), "mods: force outfit: outfits applied");
+    }
 }
 
 /// viper: `void Vehicle_PlaceOnGroundProperly(CVehicle*)`, what the game's spawn cheat runs to
@@ -1080,11 +1604,7 @@ pub(super) fn run(c: MenuCommand) {
         command::GIVE_WEAPON => {
             give_weapon(c.a);
         }
-        command::GIVE_ALL_WEAPONS => {
-            let items = weapon_items();
-            let given = items.iter().filter(|(hash, ..)| give_weapon(*hash)).count();
-            tracing::info!(given, of = items.len(), "mods: all weapons given");
-        }
+        command::GIVE_ALL_WEAPONS => give_all_start(),
         command::VEHICLE_REFRESH => vehicle_refresh(),
         command::VEHICLE_ITEM_ADD => vehicle_item(true, c.a),
         command::VEHICLE_ITEM_REMOVE => vehicle_item(false, c.a),
@@ -1100,6 +1620,9 @@ pub(super) fn run(c: MenuCommand) {
             tracing::info!("mods: player cleaned");
         }
         command::VEHICLE_FLIP => flip_vehicle(),
+        command::TELEPORT_WAYPOINT => teleport_waypoint(),
+        command::PROGRESS_BASELINE => super::progress::take_baseline(super::FRAME.load(Ordering::Acquire)),
+        command::PROGRESS_COMPARE => super::progress::compare(super::FRAME.load(Ordering::Acquire)),
         other => tracing::warn!(kind = other, "mods: unknown menu command"),
     }
 }

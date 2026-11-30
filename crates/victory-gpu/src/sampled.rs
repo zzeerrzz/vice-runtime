@@ -137,6 +137,41 @@ pub(crate) fn evict_on() -> bool {
     })
 }
 
+/// The most slots a sweep marked over about the last minute (decayed), and
+/// whether the last sweep's marks are trusted.
+static PEAK: AtomicU64 = AtomicU64::new(0);
+static PEAK_AT: AtomicU64 = AtomicU64::new(0);
+static TRUSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// A sweep marked `marked` slots at `now_ms`: marks are trusted while a
+/// sweep marks at least a quarter of the most of the last minute.
+///
+/// In the run of 2026-11-30 12:43 the sweeps went from 12,000-20,000 marks to
+/// the same 1,426 every time (the world's shaders no longer marking): every
+/// texture picked by index then looked unread, and eviction let go of 9,088
+/// of 9,088 of them, the sand under the character among them (black).
+fn note_sweep(marked: u64, now_ms: u64) {
+    let (peak, at) = (PEAK.load(Relaxed), PEAK_AT.load(Relaxed));
+    let (peak, at) = if marked >= peak || now_ms.saturating_sub(at) > 60_000 { (marked.max(peak / 2), now_ms) } else { (peak, at) };
+    PEAK.store(peak, Relaxed);
+    PEAK_AT.store(at, Relaxed);
+    // The same count sweep after sweep is a frozen pass (1,426 each time
+    // there), whatever the minute's most has decayed to.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SAME: AtomicU64 = AtomicU64::new(0);
+    let repeated = marked > 0 && LAST.swap(marked, Relaxed) == marked;
+    let same = if repeated { SAME.fetch_add(1, Relaxed) + 1 } else { SAME.store(0, Relaxed); 0 };
+    let trusted = marked.saturating_mul(4) >= peak && same < 3;
+    if TRUSTED.swap(trusted, Relaxed) != trusted {
+        tracing::warn!(marked, peak, trusted, "sampled marks: a sweep's marks against the last minute's most; eviction of textures picked by index follows");
+    }
+}
+
+/// Whether slot eviction may trust the marks now ([`note_sweep`]).
+pub(crate) fn marks_trusted() -> bool {
+    TRUSTED.load(Relaxed)
+}
+
 /// Slots picked by index that slot eviction put back to null, by index,
 /// with the heaps (addresses) they are of.
 static EVICTED: std::sync::Mutex<std::collections::BTreeMap<u32, Vec<usize>>> =
@@ -210,6 +245,7 @@ fn take(m: &Marks, frame: u64) {
     }
     // A sweep over every part is over.
     COUNTS[1].store(0, Relaxed);
+    note_sweep(sweep, crate::host::now_ms());
     let now = crate::host::now_ms();
     if now >= COUNTS[2].load(Relaxed) + 5000 {
         COUNTS[2].store(now, Relaxed);

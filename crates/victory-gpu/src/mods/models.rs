@@ -57,6 +57,11 @@ fn u64_at(at: u64) -> Option<u64> {
     read::<8>(at).map(u64::from_le_bytes)
 }
 
+/// What the last [`all`] passed over: buckets (as the registry gives their
+/// count), entries, entries without an index, with their valid bit clear,
+/// and with no info.
+static CENSUS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// Every registered model, from the registry's hash buckets.
 pub(super) fn all() -> Vec<Model> {
     let base = BASE.load(Ordering::Acquire) as u64;
@@ -69,22 +74,31 @@ pub(super) fn all() -> Vec<Model> {
     if slots == 0 || stride == 0 || valid == 0 {
         return out;
     }
-    for b in 0..u64::from(buckets.min(4096)) {
+    let mut census = [u64::from(buckets), 0, 0, 0, 0];
+    // The registry's own bucket count (v1.0.2.1: 10,007); the cap is only a bound against a bad
+    // read. At 4,096 the 5,911 buckets past it, most of the vehicles among them, went unread.
+    for b in 0..u64::from(buckets.min(1 << 16)) {
         let bucket = base + BUCKETS + b * BUCKET_SIZE;
         let (Some(count), Some(hashes), Some(indices)) = (u32_at(bucket + 4), u64_at(bucket + 8), u64_at(bucket + 0x18)) else {
             continue;
         };
         for k in 0..u64::from(count.min(1 << 20)) {
             let (Some(hash), Some(index)) = (u64_at(hashes + 8 * k), u32_at(indices + 4 * k)) else { break };
+            census[1] += 1;
             let index = index & NO_INDEX;
             if index == NO_INDEX {
+                census[2] += 1;
                 continue;
             }
             let Some([bits]) = read::<1>(valid + u64::from(index >> 3)) else { continue };
             if bits >> (index & 7) & 1 == 0 {
+                census[3] += 1;
                 continue;
             }
-            let Some(info) = u64_at(slots + u64::from(index) * u64::from(stride)).filter(|&i| i != 0) else { continue };
+            let Some(info) = u64_at(slots + u64::from(index) * u64::from(stride)).filter(|&i| i != 0) else {
+                census[4] += 1;
+                continue;
+            };
             let kind = read::<1>(info + 0x99).map_or(0, |[k]| k & 7);
             let mut model = Model { hash, index, info, kind, class: 0, label: 0, make: 0, texts: Vec::new() };
             if kind == VEHICLE {
@@ -95,6 +109,9 @@ pub(super) fn all() -> Vec<Model> {
             }
             out.push(model);
         }
+    }
+    for (c, n) in CENSUS.iter().zip(census) {
+        c.store(n, Ordering::Relaxed);
     }
     out
 }
@@ -146,6 +163,11 @@ pub(super) fn dump() -> Vec<Model> {
             models.len(),
             vehicles.len(),
             peds
+        );
+        let [buckets, entries, no_index, not_valid, no_info] = CENSUS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let _ = writeln!(
+            out,
+            "# registry: {buckets} buckets (read up to 65536), {entries} entries; passed over: {no_index} without an index, {not_valid} not valid (not loaded?), {no_info} without info"
         );
         for m in &vehicles {
             let check = u64_at(m.info + 0x60).map_or("?", |h| if h == m.hash { "ok" } else { "differs" });

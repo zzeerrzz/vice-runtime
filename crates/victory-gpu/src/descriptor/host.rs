@@ -109,6 +109,15 @@ impl Made {
         self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// [`Made::lock`] without waiting: `None` while another thread holds it.
+    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.locks[index as usize % Self::LOCKS].try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn get(&self, index: u32) -> Option<u64> {
         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -1509,20 +1518,34 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        let Due { mut again, mut fresh, checked } = self;
+        Self::ordered_parts(&mut again, &mut fresh, &checked, max)
+    }
+
+    /// [`Due::ordered`] of `again` and `fresh` (reordered in place), their
+    /// records in `checked` (shared: [`Due::ordered_seen_first`] orders two
+    /// parts of the same vectors against it).
+    fn ordered_parts(
+        again: &mut [(u32, u64, u32)],
+        fresh: &mut [(u32, u64)],
+        checked: &[Checked],
+        max: usize,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
-        let Due { mut again, mut fresh, checked } = self;
         // By the number of the write, counted over the run.
-        if again.len() > max {
+        let again = if again.len() > max {
             again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
-            again.truncate(max);
-        }
+            &mut again[..max]
+        } else {
+            again
+        };
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
         let cap = (again.len() + fresh.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
-        for &(index, write, checked_pos) in &again {
+        for &(index, write, checked_pos) in again.iter() {
             order.push((index, write));
             known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
         }
@@ -1564,7 +1587,63 @@ impl Due {
         known.resize(order.len(), None);
         (order, known)
     }
+
+    /// [`Due::ordered`] over the slots `seen` holds (a shader sampled them
+    /// lately: what is on screen), then over the others with what is left of
+    /// `max`; each part in [`Due::ordered`]'s own order. Returns how many of
+    /// the order were seen.
+    fn ordered_seen_first(self, max: usize, seen: impl Fn(u32) -> bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, usize) {
+        let Due { mut again, mut fresh, checked } = self;
+        // The seen ones moved to the front in place (no vectors made: the
+        // queue is taken some 60 times a second, 20,000 slots each).
+        fn front<T>(v: &mut [T], seen: impl Fn(&T) -> bool) -> usize {
+            let mut k = 0;
+            for i in 0..v.len() {
+                if seen(&v[i]) {
+                    v.swap(i, k);
+                    k += 1;
+                }
+            }
+            k
+        }
+        let a = front(&mut again, |e| seen(e.0));
+        let f = front(&mut fresh, |e| seen(e.0));
+        let (again_seen, again_rest) = again.split_at_mut(a);
+        let (fresh_seen, fresh_rest) = fresh.split_at_mut(f);
+        if a == 0 && f == 0 {
+            let (order, known) = Self::ordered_parts(again_rest, fresh_rest, &checked, max);
+            return (order, known, 0);
+        }
+        let (mut order, mut known) = Self::ordered_parts(again_seen, fresh_seen, &checked, max);
+        let first = order.len();
+        let left = max - first;
+        if left > 0 {
+            let (rest, rest_known) = Self::ordered_parts(again_rest, fresh_rest, &checked, left);
+            order.extend(rest);
+            known.extend(rest_known);
+        }
+        (order, known, first)
+    }
 }
+
+/// `VICTORY_TEXTURE_SEEN_FIRST` (on by default; `0`: off): with
+/// `VICTORY_SAMPLED_MARKS=1`, the textures due that a shader sampled in the
+/// last [`SEEN_FRAMES`] frames are uploaded before the others, within the
+/// same budget. The queue served them by the order the title wrote them: a
+/// scene's first minutes (some 20,000 due) left what is in front of the
+/// camera white or black while far or hidden ones went first, until a pause
+/// let the backlog drain.
+fn seen_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SEEN_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// Frames a sampled mark keeps a slot ahead (the marks are swept in 8).
+const SEEN_FRAMES: u64 = 32;
+
+/// Since the start: passes that took slots due, slots taken, and of those
+/// the ones a shader had sampled lately (`VICTORY_TEXTURE_SEEN_FIRST`).
+pub(crate) static SEEN_FIRST_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 impl TextureQueue {
     /// Position of `index` in `self.entries` if it is still the write the pass
@@ -2774,7 +2853,32 @@ impl HostHeap {
         self.due_hints[0].store(next_hint(due.again.len()), Ordering::Relaxed);
         self.due_hints[1].store(next_hint(due.fresh.len()), Ordering::Relaxed);
         self.due_hints[2].store(next_hint(due.checked.len()), Ordering::Relaxed);
-        let (order, known) = due.ordered(max);
+        let marks_on = crate::sampled::sampled_since(0, 0).is_some();
+        let (order, known) = if seen_first() && marks_on {
+            let cutoff = frame.saturating_sub(SEEN_FRAMES);
+            let (order, known, first) =
+                due.ordered_seen_first(max, |index| crate::sampled::sampled_since(index, cutoff) == Some(true));
+            SEEN_FIRST_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            SEEN_FIRST_COUNTS[1].fetch_add(order.len() as u64, Ordering::Relaxed);
+            SEEN_FIRST_COUNTS[2].fetch_add(first as u64, Ordering::Relaxed);
+            static LINE: AtomicU64 = AtomicU64::new(0);
+            let now = crate::host::now_ms();
+            if now >= LINE.load(Ordering::Relaxed) + 5000 {
+                LINE.store(now, Ordering::Relaxed);
+                let [passes, taken, seen] = SEEN_FIRST_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+                tracing::info!(
+                    passes,
+                    taken,
+                    seen,
+                    last_taken = order.len(),
+                    last_seen = first,
+                    "textures due taken on-screen first (VICTORY_TEXTURE_SEEN_FIRST), since the start"
+                );
+            }
+            (order, known)
+        } else {
+            due.ordered(max)
+        };
         (order, known, census)
     }
 
@@ -3616,16 +3720,20 @@ impl HostHeap {
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
-    /// there and goes now. True if the slot was made.
-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
-        let _made = self.made.lock(index);
+    /// there and goes now. `Some(true)` if the slot was made, `None` if its
+    /// lock was held: slot eviction holds the table of textures, and a thread
+    /// that holds a slot's lock (`mirror_inner`) can wait for the placed
+    /// textures, whose holder waits for that table (the 30 s hang of
+    /// 2026-11-29 22:35, minidump: submit, three mirrors and a list thread).
+    pub(crate) fn texture_slot_evicted(&self, index: u32) -> Option<bool> {
+        let _made = self.made.try_lock(index)?;
         if self.made.get(index).is_none_or(|key| key == 0) {
-            return false;
+            return Some(false);
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
         self.unmake(index);
-        true
+        Some(true)
     }
 
     /// The memory of the texture title slot `index` views is there (again):

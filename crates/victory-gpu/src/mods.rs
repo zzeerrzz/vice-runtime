@@ -58,8 +58,10 @@
 #![cfg(windows)]
 
 mod actions;
+mod guard;
 mod models;
 mod noclip;
+mod progress;
 mod sampler;
 mod spawn;
 mod trace;
@@ -193,6 +195,7 @@ pub fn attach(base: usize) {
     BASE.store(base, Ordering::Release);
     // The commands' call site: where our own commands run (`pump`), and the trace if asked for.
     trace::attach(base, std::env::var("VICTORY_MODS_TRACE").ok().as_deref() == Some("1"));
+    guard::attach(base);
     let site = (base + UPDATE) as *mut u8;
     // SAFETY: the title's image is mapped; we read 16 bytes of its code.
     let found = unsafe { std::slice::from_raw_parts(site, 16) };
@@ -479,6 +482,16 @@ fn pump() {
         actions::bulletproof_tyres(menu_options & MENU_BULLETPROOF_TYRES != 0);
         let multiplier = crate::kaxus::gameplay_value(crate::kaxus::value::ENGINE_MULTIPLIER).unwrap_or(1.5);
         actions::engine_boost(menu_options & MENU_ENGINE_BOOST != 0, multiplier);
+        // World > Time: hour and minute, Freeze Time (bit 10), seconds per game minute.
+        const MENU_FREEZE_TIME: u32 = 1 << 10;
+        actions::world_time(menu_options & MENU_FREEZE_TIME != 0);
+    }
+    // World > Auto Teleport to Waypoint (bit 11); the blips that appear are noted either way.
+    const MENU_AUTO_WAYPOINT: u32 = 1 << 11;
+    if frame % 30 == 0 {
+        actions::waypoint_tick(menu_options & MENU_AUTO_WAYPOINT != 0);
+        let force = crate::kaxus::gameplay_value(crate::kaxus::value::FORCE_OUTFIT).is_some_and(|v| v >= 0.5);
+        actions::force_outfit_tick(force);
     }
     // The vehicle the character sits in, logged when it changes (the vehicle pages depend on it).
     static SEATED: AtomicUsize = AtomicUsize::new(0);
@@ -501,8 +514,10 @@ fn pump() {
         let Some(command) = crate::kaxus::take_command() else { break };
         actions::run(command);
     }
+    progress::tick(frame);
     actions::preview_tick();
     actions::dressing_tick();
+    actions::give_all_tick();
     actions::money_tick();
     if frame % 120 == 0 {
         actions::weapons_send_once();

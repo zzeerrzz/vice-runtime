@@ -44,6 +44,9 @@ GET_CLOCK_SECONDS=0x3cd0f00        # sûr
 GET_CLOCK_YEAR=0x3cd0f50           # sûr
 GET_FRAME_COUNT=0x3e85700          # probable : compteur qui monte d'un par image
 GET_GAME_TIMER=0x3e87e10           # probable : millisecondes croissantes
+SET_CLOCK_TIME=0x3cd69a0           # sûr : (heure, minute, seconde, bool) ; impl 0x143cde5e0 → 0x141ab9b20, l'horloge 0x14ab5cdd0
+GET_BLIP_COORDS=0x44be560          # sûr : (id du blip) → vecteur ; impl 0x145e53670 → 0x1415446d0, fournisseur de position +0xb0
+SET_MILLISECONDS_PER_GAME_MINUTE=0x3cd7780  # sûr : (ms) ; 0 ignoré ; écrit 0x147f028e4, que lit le setter de l'horloge
 
 # --- Modèles et streaming (groupe 0x445c500-0x446a870)
 IS_MODEL_A_PED=0x44604e0           # sûr : infos modèle +0x99 & 7 == 6
@@ -94,3 +97,4 @@ GET_VEHICLE_WHEEL_COUNT=0x4a87440  # viper : (véhicule) -> i32
 CLEAR_PED_BLOOD_DAMAGE=0x4bc7ca0   # probable : groupe PED alphabétique (bloc CLEAR_), impl 0x145e8f500 efface toutes les zones (masque 0x7fff) d'un composant de dégâts ; appelée 2 fois sur le joueur au chargement
 CLEAR_PED_ENV_DIRT=0x4bc7e70       # probable : impl 0x14583c730 remet à 0 deux triplets (+0x154, +0x20c) du composant 0x144e726b0 ; appelée au chargement
 CLEAR_PED_WETNESS=0x4bc8440        # probable : impl 0x145e8f480 remet à 0 +0x374 du composant 0x144e726b0 ; appelée au chargement
+SET_ENTITY_COLLISION=0x3c13540     # trouvé 30/11 : (entité, actif, garder la physique) ; corps 0x143c27b50, vtable +0x148 coupe, +0x140 rétablit
