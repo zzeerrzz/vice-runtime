@@ -123,10 +123,16 @@ const MONEY_CAP: u64 = 1_000_000_000;
 const LOCK_ENTER: usize = 0x4b40;
 const LOCK_LEAVE: usize = 0x4d9_dab0;
 const OUTFIT_LOCK: usize = 0x789_5ab8;
-/// `OutfitEntry* Outfit_Lookup(u32 outfit)` (under the outfit lock): u32 count at 76, items at 80.
+/// `OutfitEntry* Outfit_Lookup(u32 outfit)` (under the outfit lock). The public item list is
+/// `{u32 capacity, u32 count, Item*}` at +0x48. `OUTFIT_CAPTURE_PED` also keeps its 12-byte
+/// captured variation records at +0x68; ambient peds can have only that second list populated.
 const OUTFIT_LOOKUP: usize = 0x277_2490;
-const OUTFIT_ITEM_COUNT: u64 = 76;
-const OUTFIT_ITEMS: u64 = 80;
+const OUTFIT_ITEM_COUNT: u64 = 0x4c;
+const OUTFIT_ITEMS: u64 = 0x50;
+const OUTFIT_ITEM_SIZE: u64 = 8;
+const OUTFIT_CAPTURED_COUNT: u64 = 0x6c;
+const OUTFIT_CAPTURED_ITEMS: u64 = 0x70;
+const OUTFIT_CAPTURED_ITEM_SIZE: u64 = 12;
 const OUTFIT_MAX_ITEMS: u32 = 255;
 /// `bool Outfit_Request(u32 outfit, i32 owner, Functor32* done, Functor32* failed)`; owner 6 = scripts.
 /// viper: `PhysicsComp* (u32 entityId)` and `void PhysComp_SetVelocity(comp, const float4*)` (m/s,
@@ -929,7 +935,32 @@ fn capture_outfit(ped: Handle) -> Option<(u32, Vec<(u32, u32)>)> {
                 if list_at == 0 {
                     break;
                 }
-                if let (Some(hash), Some(variant)) = (u32_at(list_at + i * 8), u32_at(list_at + i * 8 + 4)) {
+                if let (Some(hash), Some(variant)) = (
+                    u32_at(list_at + i * OUTFIT_ITEM_SIZE),
+                    u32_at(list_at + i * OUTFIT_ITEM_SIZE + 4),
+                ) && hash != 0
+                    && !items.contains(&(hash, variant))
+                {
+                    items.push((hash, variant));
+                }
+            }
+            // `FUN_141ad8e10` (the body of OUTFIT_CAPTURE_PED) fills this second vector with
+            // 12-byte `{hash, variant, flags}` records. Story/ambient peds often have no public
+            // outfit items, which made the old reader report an empty outfit despite a valid ped.
+            let captured_count = u32_at(entry + OUTFIT_CAPTURED_COUNT)
+                .unwrap_or(0)
+                .min(OUTFIT_MAX_ITEMS) as u64;
+            let captured_at = u64_at(entry + OUTFIT_CAPTURED_ITEMS).unwrap_or(0);
+            for i in 0..captured_count {
+                if captured_at == 0 {
+                    break;
+                }
+                if let (Some(hash), Some(variant)) = (
+                    u32_at(captured_at + i * OUTFIT_CAPTURED_ITEM_SIZE),
+                    u32_at(captured_at + i * OUTFIT_CAPTURED_ITEM_SIZE + 4),
+                ) && hash != 0
+                    && !items.contains(&(hash, variant))
+                {
                     items.push((hash, variant));
                 }
             }
